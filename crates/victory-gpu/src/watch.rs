@@ -2553,6 +2553,13 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    // A guarded page of a kept landing fails a kernel write: it lands, and
+    // its guard goes, first (`crate::landdefer`).
+    crate::landdefer::kernel_touches(at, len);
+    // (Views the runtime keeps in its books alone are not made real here:
+    // the runtime tells of DirectStorage's writes into pages through this,
+    // which need no view of the title's; our own writes through the kernel
+    // make them real before, `copy_mapped`.)
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -2582,6 +2589,9 @@ pub struct KernelWrite(usize, usize);
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     // The kernel's write does not fault into the handler.
     materialize(at, len);
+    // Nor does it take a guard page of a kept landing: it would fail there
+    // (`crate::landdefer`). What is kept there lands, and its guard goes.
+    crate::landdefer::kernel_touches(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
@@ -3093,6 +3103,17 @@ pub fn use_lazy_views(materialize: fn(usize, usize) -> bool) {
     let _ = LAZY_VIEWS.set(materialize);
 }
 
+/// Whether the runtime may keep the views of page-mapping copies into
+/// memory the console's CPU cannot reach in its books alone
+/// (`VICTORY_PAGE_MAP_GPU_ONLY`): only when every reader of ours of title
+/// memory takes the fault (our own copies, `crate::safecopy`), what shaders
+/// wrote lands through our own view of the pages (`VICTORY_LAND_BESIDE`),
+/// and the card reads none of it in place (`VICTORY_INPLACE`,
+/// `VICTORY_UMA_DRIVER`).
+pub fn lazy_views_allowed() -> bool {
+    crate::safecopy::on() && crate::land::beside() && crate::inplace::level() == 0 && !crate::uma_driver::on()
+}
+
 /// Makes title memory `[at, at + len)` that the runtime mapped lazily a
 /// mapping of the host's ([`use_lazy_views`]); whether any of it was lazy.
 /// Called before every touch of title memory the fault handler below does
@@ -3189,7 +3210,7 @@ pub fn title_memory_made_real(at: usize, len: usize) {
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
 pub(crate) fn install() {
-    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS};
+    use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, NTSTATUS, STATUS_GUARD_PAGE_VIOLATION};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
         EXCEPTION_POINTERS,
@@ -3200,6 +3221,14 @@ pub(crate) fn install() {
         let r = unsafe { &*(*info).ExceptionRecord };
         const READ: usize = 0;
         const WRITE: usize = 1;
+        // A guard of a kept landing (`crate::landdefer`): the fault took the
+        // guard flag off; what is kept lands, and the access goes on.
+        if r.ExceptionCode == STATUS_GUARD_PAGE_VIOLATION
+            && r.NumberParameters >= 2
+            && crate::landdefer::hit(r.ExceptionInformation[1])
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // A fault of our own copies (`crate::safecopy`): whatever it is, if
         // it is not a block we guard, the copy fails and goes on from there.
         let ours = crate::safecopy::failing_exit(r.ExceptionAddress as usize);

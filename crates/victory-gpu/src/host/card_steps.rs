@@ -759,6 +759,15 @@ impl Taken {
         })
     }
 
+    /// The title memory its steps write in place of the title's CPU (in
+    /// order, joined): on the console the CPU wrote those bytes and sees them
+    /// at once, so their landing is never kept ([`crate::landdefer`]).
+    pub(super) fn copied_ranges(&self) -> Vec<(usize, usize)> {
+        let mut ranges: Vec<(usize, usize)> = self.copied.iter().map(|(_, from, to)| (*from, *to)).collect();
+        crate::landdefer::join(&mut ranges);
+        ranges
+    }
+
     /// The submission has run and landed: the list and its buffer are free.
     pub(super) fn landed(self) {
         // The host copies its steps held go; its commands stay until the

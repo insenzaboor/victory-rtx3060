@@ -5270,7 +5270,12 @@ impl Shadow {
         let (Some(&(lo, _)), Some(&(_, hi))) = (runs.first(), runs.last()) else {
             return;
         };
-        let busy: Vec<(usize, usize)> = {
+        // Kept pieces of this copy (`crate::landdefer`): their bytes on the
+        // card are the shaders' until they have come down to title memory,
+        // and are sent over, at their place in the queue, never written
+        // over directly ([`crate::landdefer::kept_runs`]).
+        let kept = crate::landdefer::kept_runs(std::ptr::from_ref(self) as usize, self.start as usize, lo, hi);
+        let mut busy: Vec<(usize, usize)> = {
             let mut in_air = card.direct.in_air.lock().unwrap_or_else(|e| e.into_inner());
             if in_air.is_empty() {
                 Vec::new()
@@ -5287,6 +5292,7 @@ impl Shadow {
                     .collect()
             }
         };
+        busy.extend(kept);
         let (send, direct) = crate::rebar::split_runs(&runs, &busy);
         if !send.is_empty() {
             crate::rebar::STATS[2].fetch_add(send.iter().map(|r| (r.1 - r.0) as u64).sum(), Ordering::Relaxed);
@@ -7189,6 +7195,41 @@ mod direct_tests {
         assert_eq!(&c.card()[..1000], &c.title()[..1000]);
         assert_eq!(&c.card()[2000..4096], &c.title()[2000..4096]);
         assert!(c.untouched(1000, 2000));
+    }
+
+    /// Kept landings (`crate::landdefer`, `VICTORY_LAND_DEFERRED`) with
+    /// direct card sides: what shaders wrote to a kept piece stays on the
+    /// card until the piece comes down. A refresh over it sends the title's
+    /// bytes there at their place in the queue, behind the flights that
+    /// wrote the piece, and writes only the rest straight in; once the piece
+    /// has landed, the same refresh goes straight in again. (The only kept
+    /// pieces in the book here are this copy's.)
+    #[test]
+    fn a_refresh_over_a_kept_piece_is_sent_and_never_written_over() {
+        const SHADERS: u8 = 0x5a;
+        let c = copy();
+        // What shaders wrote, on the card only.
+        // SAFETY: the card side's memory, leaked in `copy_of`.
+        unsafe { std::ptr::write_bytes(c.card.add(4096), SHADERS, 4096) };
+        let key = Arc::as_ptr(&c.shadow) as usize;
+        crate::landdefer::note_kept(&[(c.start() + 4096, c.start() + 8192, key)]);
+        assert_eq!(crate::landdefer::kept_runs(key, c.start(), 0, LEN), vec![(4096, 8192)]);
+        assert_eq!(crate::landdefer::kept_runs(key, c.start(), 5000, 6000), vec![(5000, 6000)], "cut to what is asked");
+        assert!(crate::landdefer::kept_runs(key + 1, c.start(), 0, LEN).is_empty(), "another copy's");
+        assert!(crate::landdefer::kept_runs(key, c.start(), 8192, LEN).is_empty(), "after it");
+        c.shadow.copy(c.start() + 1000, c.start() + 9000);
+        assert_eq!(c.shadow.card_dirty_now(), vec![(4096, 8192)], "sent, at its place in the queue");
+        assert!(c.card()[4096..8192].iter().all(|&b| b == SHADERS), "the shaders' bytes stay until they land");
+        assert_eq!(&c.card()[1000..4096], &c.title()[1000..4096]);
+        assert_eq!(&c.card()[8192..9000], &c.title()[8192..9000]);
+        assert!(c.untouched(0, 1000) && c.untouched(9000, LEN));
+        // The piece landed: nothing is kept.
+        crate::landdefer::note_kept(&[]);
+        assert!(crate::landdefer::kept_runs(key, c.start(), 0, LEN).is_empty());
+        c.shadow.take_dirty();
+        c.shadow.copy(c.start() + 4096, c.start() + 8192);
+        assert_eq!(&c.card()[4096..8192], &c.title()[4096..8192]);
+        assert!(c.shadow.card_dirty_now().is_empty());
     }
 
     #[test]

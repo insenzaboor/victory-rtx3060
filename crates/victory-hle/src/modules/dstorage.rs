@@ -851,6 +851,9 @@ impl Lanes {
                 "dstorage: last {:.1} s",
                 elapsed.as_secs_f64()
             );
+            if let Some(line) = super::xmem::gpu_only_line() {
+                tracing::info!("{line}");
+            }
             self.done = Default::default();
             self.bcpack = Default::default();
             self.since = None;
