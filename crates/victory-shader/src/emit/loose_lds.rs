@@ -62,3 +62,72 @@ pub(super) fn with<R>(f: impl FnOnce() -> R) -> R {
     LDS_LOOSE.set(was);
     r
 }
+
+thread_local! {
+    /// A test's choice for [`lds_in_wave`], for its thread only.
+    #[cfg(test)]
+    pub(super) static TEST_LDS_IN_WAVE: Cell<Option<bool>> = const { Cell::new(None) };
+}
+
+/// `VICTORY_LDS_IN_WAVE=1` (off by default; part of the shader cache's key while on): a
+/// compute program in a group of several console waves that shares LDS within a console
+/// wave without a barrier ([`lds_unbarriered`]) keeps the console's waves, as a program of
+/// one console wave already does: its threads take console lanes (`lower`'s
+/// `console_lanes`), and a console wave64 on a 32-lane host runs as two host waves that
+/// meet before its LDS accesses (`lower::lds_meetings`). Without it such a program runs on
+/// whatever waves the host makes, and a lane reads LDS another lane of its console wave
+/// has not yet written there (the corpus's `lds_in_wave`: lanes 32..63 of each console
+/// wave read the mirrored lanes' words as 0).
+pub fn lds_in_wave() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LDS_IN_WAVE.get() {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_IN_WAVE").is_some_and(|v| v == "1"))
+}
+
+/// Whether `p` writes LDS and reaches an LDS read (or reads LDS and reaches a write) on a
+/// path through no `s_barrier`: a lane may then see what another lane of its wave wrote
+/// with nothing between them but the wave's lockstep. (Atomics count as writes; `ds_swizzle`
+/// and the permutes move no memory.)
+pub(super) fn lds_unbarriered(p: &crate::ir::Program) -> bool {
+    use crate::gfx10::Fields;
+    // what each block has seen since the last barrier at its start: (read, written)
+    let n = p.blocks.len();
+    let mut at_start = vec![(false, false); n];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (b, block) in p.blocks.iter().enumerate() {
+            let (mut read, mut written) = at_start[b];
+            for i in &block.insts {
+                let name = i.name();
+                if name == "s_barrier" {
+                    (read, written) = (false, false);
+                    continue;
+                }
+                if !matches!(i.fields, Fields::Ds { .. }) || name.starts_with("ds_swizzle") || name.contains("permute") {
+                    continue;
+                }
+                let reads = name.starts_with("ds_read");
+                if reads && written || !reads && read {
+                    return true;
+                }
+                if reads {
+                    read = true;
+                } else {
+                    written = true;
+                }
+            }
+            for s in block.exit.successors() {
+                let next = (at_start[s].0 | read, at_start[s].1 | written);
+                if next != at_start[s] {
+                    at_start[s] = next;
+                    changed = true;
+                }
+            }
+        }
+    }
+    false
+}

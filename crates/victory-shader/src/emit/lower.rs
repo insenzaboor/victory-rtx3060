@@ -1758,7 +1758,13 @@ impl<'a> Lower<'a> {
                     || reads_mask_as_data(x.st, i)
             }) || lane_constant_masks(x.st)
                 // (a branch the wave takes together asks the wave)
-                || !x.st.wide.is_empty();
+                || !x.st.wide.is_empty()
+                // LDS shared within a console wave of a group of several (one console wave's
+                // is taken below), with `VICTORY_LDS_IN_WAVE=1` (`loose_lds::lds_in_wave`)
+                || super::loose_lds::lds_in_wave()
+                    && s.lds_dwords > 0
+                    && cs.threads.iter().product::<u32>() > if x.native.wave64 { 64 } else { 32 }
+                    && super::loose_lds::lds_unbarriered(p);
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
@@ -2520,7 +2526,14 @@ impl<'a> Lower<'a> {
                     let c = self.cur;
                     let (lo, hi) = self.exchange_halves(c, rb);
                     let (lo, hi) = (back(self, lo), back(self, hi));
-                    self.join_halves(op, lo, hi, float)
+                    let joined = self.join_halves(op, lo, hi, float);
+                    // no upper half: the lower half's result is the wave's (0 is no identity
+                    // of AND, MIN or signed MAX)
+                    let c = self.cur;
+                    match self.upper_half(c) {
+                        Some(here) => self.s.m.select(c, here, joined, lo),
+                        None => joined,
+                    }
                 }
             }
         } else {
@@ -4986,11 +4999,42 @@ impl<'a> Lower<'a> {
         self.group_sync(e);
         let lane = self.s.op(e, "waveGetLaneIndex", Attr::ReadOnly, i32t, 111, &[]);
         let first = self.s.m.cmp(e, pred::EQ, lane, zero);
-        let step = self.s.m.i32(if self.twin.is_some() { 64 } else { 32 });
-        let add = self.s.m.select(e, first, step, zero);
-        let ptr = self.s.m.element(e, lds, k);
-        let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
-        let base = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
+        let w = if self.twin.is_some() { 64 } else { 32 };
+        let step = self.s.m.i32(w);
+        let group: u32 = self.s.threads.map_or(w, |t| t.iter().product());
+        let base = if self.twin.is_none() && group % w != 0 {
+            // A group that is not a whole number of host waves has one partial host wave
+            // (120 threads: three of 32 and one of 24). Taking 32 like the others, it took
+            // the console threads of whichever block it reached first, and when that was not
+            // the last block the threads past its lanes never ran (with the partial wave
+            // first: console threads 24..31 lost and every later lane's place 8 short). As
+            // `wave_ticket`: a full wave adds 32 to the counter's low 16 bits and takes the
+            // blocks in front, the partial wave adds its count to the high 16 and takes what
+            // follows every full block. (Its lanes are taken to be its first ones, as a
+            // host fills a group's last wave.)
+            let one = self.s.m.i32(1);
+            let (sum, unsigned) = (self.s.m.i8(0), self.s.m.i8(1));
+            let count = self.s.op(e, "waveActiveOp.i32", Attr::NoUnwind, i32t, 119, &[one, sum, unsigned]);
+            let full = self.s.m.cmp(e, pred::EQ, count, step);
+            let sixteen = self.s.m.i32(16);
+            let high = self.s.m.bin(e, Bin::Shl, count, sixteen);
+            let take = self.s.m.select(e, full, step, high);
+            let add = self.s.m.select(e, first, take, zero);
+            let ptr = self.s.m.element(e, lds, k);
+            let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
+            let found = self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old]);
+            let low_mask = self.s.m.i32(0xffff);
+            let low = self.s.m.bin(e, Bin::And, found, low_mask);
+            let past = self.s.m.bin(e, Bin::LShr, found, sixteen);
+            let blocks = self.s.m.i32(group / w * w);
+            let tail = self.s.m.bin(e, Bin::Add, blocks, past);
+            self.s.m.select(e, full, low, tail)
+        } else {
+            let add = self.s.m.select(e, first, step, zero);
+            let ptr = self.s.m.element(e, lds, k);
+            let old = self.s.m.atomic(e, Rmw::Add, ptr, add);
+            self.s.op(e, "waveReadLaneFirst.i32", Attr::NoUnwind, i32t, 118, &[old])
+        };
         self.s.flags |= flags::WAVE_OPS;
         if aliased {
             // every wave has its base: the title's dword is zero again before its code runs
@@ -5145,7 +5189,34 @@ impl<'a> Lower<'a> {
         let hi = self.s.m.load(at, p1);
         // the slots are written again only after every thread read them
         self.group_sync(at);
+        // (a console wave with no upper half: its slot is nobody's, 0 instead)
+        let hi = match self.upper_half(at) {
+            Some(here) => {
+                let z = self.s.m.i32(0);
+                self.s.m.select(at, here, hi, z)
+            }
+            None => hi,
+        };
         (lo, hi)
+    }
+
+    /// `exchange` in a group whose last console wave has no upper half (the group's size
+    /// mod 64 is 1 to 32, past 32 threads: 96 threads are a full console wave and a lower
+    /// half): in block `at`, whether this thread's console wave has one; `None` where every
+    /// console wave does. No host wave gives that half's exchange dword, which read whatever
+    /// the LDS held (an AND or MIN over the wave came out 0, or another group's), so
+    /// [`Self::exchange_halves`] gives 0 for it, and a reduction the lower half's own result.
+    fn upper_half(&mut self, at: usize) -> Option<V> {
+        let group: u32 = self.s.threads?.iter().product();
+        if group <= 32 || !(1..=32).contains(&(group % 64)) {
+            return None;
+        }
+        let thread = self.console_thread();
+        let (k63, k32) = (self.s.m.i32(!63), self.s.m.i32(32));
+        let first = self.s.m.bin(at, Bin::And, thread, k63);
+        let upper = self.s.m.bin(at, Bin::Add, first, k32);
+        let n = self.s.m.i32(group);
+        Some(self.s.m.cmp(at, pred::IULT, upper, n))
     }
 
     /// The first of the two exchange dwords of this thread's console wave (made in the entry
@@ -9864,6 +9935,24 @@ impl<'a> Lower<'a> {
                     xs.push(x);
                 }
                 let mut r = self.fmad(xs[0], xs[1], xs[2]);
+                // An addend of +0 (the inline constant, as the compiler writes a product
+                // converted to a half): the console's fused sum of a zero product is +0, -0
+                // times anything included; the host may take `FMad(a, b, 0)` as the product
+                // alone, which keeps -0 (NVIDIA does: the corpus's `halves`). A product that
+                // is not exactly zero keeps the host's result.
+                let plus_zero = matches!(v.src.get(2), Some(Operand::Const(128)))
+                    && (v.neg | v.neg_hi) >> 2 & 1 == 0;
+                if plus_zero {
+                    let c = self.cur;
+                    let z = self.s.m.f32(0);
+                    let a0 = self.s.m.cmp(c, pred::OEQ, xs[0], z);
+                    let b0 = self.s.m.cmp(c, pred::OEQ, xs[1], z);
+                    let zero_product = self.s.m.bin(c, Bin::Or, a0, b0);
+                    // (0 times NaN or infinity is NaN, which the host's result already is)
+                    let r0 = self.s.m.cmp(c, pred::OEQ, r, z);
+                    let zero_sum = self.s.m.bin(c, Bin::And, zero_product, r0);
+                    r = self.s.m.select(c, zero_sum, z, r);
+                }
                 if name == "v_fma_mix_f32" {
                     return float(self, r);
                 }
@@ -11140,7 +11229,10 @@ impl<'a> Lower<'a> {
                 // src2 plus the sum of the unsigned differences |a - b| of
                 // the operands' bytes, halves or whole dwords, wrapping at 32
                 // bits. v_sad_hi_u8 adds the sum shifted to the high half;
-                // v_msad_u8 leaves out a byte whose mask byte (src1) is 0.
+                // v_msad_u8 leaves out a byte whose reference byte (src0) is 0
+                // (`msad4`'s reference: the console compiler passes it as src0).
+                // Masked on src1 before, which the corpus's `int_bits` caught: a
+                // zero reference summed every byte's difference.
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
                 let (width, parts) = match name {
                     "v_sad_u16" => (16, 2),
@@ -11163,7 +11255,7 @@ impl<'a> Lower<'a> {
                     let lo = self.s.m.select(c, above, y, x);
                     let mut diff = self.s.m.bin(c, Bin::Sub, hi, lo);
                     if name == "v_msad_u8" {
-                        let masked = self.s.m.cmp(c, pred::NE, y, zero);
+                        let masked = self.s.m.cmp(c, pred::NE, x, zero);
                         diff = self.s.m.select(c, masked, diff, zero);
                     }
                     sum = self.s.m.bin(c, Bin::Add, sum, diff);

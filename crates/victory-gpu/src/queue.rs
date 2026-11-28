@@ -731,15 +731,48 @@ fn overlay_resource(parameters: *const Plane) -> Option<This> {
 extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
     execute(this, count, lists);
 }
+/// `SignalX(fence, value, flush flags)`: a signal after a cache flush of the
+/// console's, which the host's ordering already covers. Left unwritten it
+/// failed, and the fence never moved: whatever waited for it waited for good.
+extern "system" fn signal_x(this: This, fence: This, value: u64, _flush: u32) -> HRESULT {
+    signal(this, fence, value)
+}
+/// `WaitX(fence, value, top-of-pipe sync params)`: [`wait`], the sync
+/// parameters being cache operations the host orders by itself.
+extern "system" fn wait_x(this: This, fence: This, value: u64, _top: *const u8) -> HRESULT {
+    wait(this, fence, value)
+}
+/// `SuspendX(flags)` and `ResumeX()`: the title's queue around a suspend of
+/// the title; the host's queue goes on as it is.
+extern "system" fn suspend_x(_: This, _flags: u32) -> HRESULT {
+    S_OK
+}
 /// Signal with sync settings for the top and bottom of the pipe; our
-/// submissions are complete when they return, so it signals at once.
+/// submissions are complete when they return, so it signals at once. The
+/// bottom settings say whether the GPU's cache is written back before the
+/// fence moves (`crate::coherency`, counted).
 extern "system" fn signal2_x(
     this: This,
     fence: This,
     value: u64,
-    _bottom: *const u8,
+    bottom: *const u8,
     _top: *const u8,
 ) -> HRESULT {
+    if !fence.is_null() {
+        crate::coherency::signal2(bottom);
+        // Whether it writes the L2 back, for the landings kept until one
+        // that does (`crate::landdefer`).
+        #[cfg(windows)]
+        crate::landdefer::signal2(fence as usize, value, bottom);
+    }
+    signal(this, fence, value)
+}
+/// The title's plain `Signal`: the driver's own flush before the fence
+/// (`crate::coherency`, counted).
+extern "system" fn signal_plain(this: This, fence: This, value: u64) -> HRESULT {
+    if !fence.is_null() {
+        crate::coherency::signal_plain();
+    }
     signal(this, fence, value)
 }
 /// Markers and events only matter to profilers.
@@ -877,6 +910,8 @@ impl Written {
                 at.cast::<u64>().write_unaligned(value);
             }
         }
+        // A fence's value: what waits for it is woken now (with the switch).
+        crate::fence::written(at as usize);
     }
 }
 
@@ -1267,7 +1302,10 @@ extern "system" fn desc(this: This, out: *mut QueueDesc) {
 /// The queue methods by their slot in older titles' queues (the 2020-era
 /// layout): IUnknown 3, object 4, device child 1, queue 26 (12 as on PC,
 /// then console ones).
-const METHODS: [(usize, *const ()); 15] = [
+const METHODS: [(usize, *const ()); 18] = [
+    (21, suspend_x as *const ()),            // 0xa8 SuspendX
+    (22, object::ignore as *const ()),       // 0xb0 ResumeX
+    (23, signal_x as *const ()),             // 0xb8 SignalX
     (0, query as *const ()),
     (2, release as *const ()),
     (7, object::parent_device as *const ()), // 0x38
@@ -1275,7 +1313,7 @@ const METHODS: [(usize, *const ()); 15] = [
     (11, marker as *const ()),               // 0x58 set marker
     (12, marker as *const ()),               // 0x60 begin event
     (13, marker as *const ()),               // 0x68 end event
-    (14, signal as *const ()),               // 0x70
+    (14, signal_plain as *const ()),         // 0x70
     (15, wait as *const ()),                 // 0x78
     (16, timestamp_frequency as *const ()),  // 0x80
     (26, desc as *const ()),                 // 0xd0
@@ -1296,19 +1334,37 @@ const fn newer_slot(slot: usize) -> usize {
     if slot >= 14 { slot + 2 } else { slot }
 }
 
-const fn queue_table(newer: bool) -> [*const (); 36] {
-    let mut f = object::d3d12_object(object::missing_table::<QUEUE, 36>());
+/// Methods only newer queues have, at their slots there: the queue's
+/// table has 38 (IUnknown 3, object 4, device child 1, queue 30), the last
+/// two `EnableLiveDebuggingX` (0x120) and `WaitX` (0x128). Our table had
+/// 36: a call of either read a function past its end.
+const NEWER_METHODS: [(usize, *const ()); 2] = [
+    (36, object::ignore as *const ()), // 0x120 EnableLiveDebuggingX
+    (37, wait_x as *const ()),         // 0x128 WaitX
+];
+
+/// Slots in a queue's table: the newer layout's 38, with room to spare
+/// (every slot logs if called and not written).
+const QUEUE_SLOTS: usize = 48;
+
+const fn queue_table(newer: bool) -> [*const (); QUEUE_SLOTS] {
+    let mut f = object::d3d12_object(object::missing_table::<QUEUE, QUEUE_SLOTS>());
     let mut i = 0;
     while i < METHODS.len() {
         let (slot, method) = METHODS[i];
         f[if newer { newer_slot(slot) } else { slot }] = method;
         i += 1;
     }
+    let mut i = 0;
+    while newer && i < NEWER_METHODS.len() {
+        f[NEWER_METHODS[i].0] = NEWER_METHODS[i].1;
+        i += 1;
+    }
     f
 }
 
-static FUNCTIONS: Table<36> = Table(queue_table(false));
-static NEWER_FUNCTIONS: Table<36> = Table(queue_table(true));
+static FUNCTIONS: Table<QUEUE_SLOTS> = Table(queue_table(false));
+static NEWER_FUNCTIONS: Table<QUEUE_SLOTS> = Table(queue_table(true));
 
 #[cfg(test)]
 mod tests {
@@ -1400,5 +1456,46 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2));
         Written::GpuTimestamp.write(at[1..].as_mut_ptr().cast(), 8);
         assert!(at[1] > first);
+    }
+
+    /// The newer queue table has the console's 38 methods where the console
+    /// has them: SignalX at 0xc8, GetDesc 0xe0, PresentX 0x100,
+    /// ExecuteCommandLists2X 0x118, WaitX 0x128 (past our old 36 slots);
+    /// SuspendX and ResumeX succeed.
+    #[test]
+    fn the_newer_queue_table_has_the_consoles_slots() {
+        let at = |t: &Table<QUEUE_SLOTS>, offset: usize| t.0[offset / 8] as usize;
+        let newer = &NEWER_FUNCTIONS;
+        assert_eq!(at(newer, 0x80), signal as *const () as usize);
+        assert_eq!(at(newer, 0x88), wait as *const () as usize);
+        assert_eq!(at(newer, 0xc8), signal_x as *const () as usize);
+        assert_eq!(at(newer, 0xe0), desc as *const () as usize);
+        assert_eq!(at(newer, 0xf8), copy_page_mappings as *const () as usize);
+        assert_eq!(at(newer, 0x100), present as *const () as usize);
+        assert_eq!(at(newer, 0x110), signal2_x as *const () as usize);
+        assert_eq!(at(newer, 0x118), execute_x as *const () as usize);
+        assert_eq!(at(newer, 0x120), object::ignore as *const () as usize);
+        assert_eq!(at(newer, 0x128), wait_x as *const () as usize);
+        assert_eq!(at(newer, 0xb8), suspend_x as *const () as usize);
+        assert_eq!(at(newer, 0xc0), object::ignore as *const () as usize);
+        // The older layout: two slots earlier from Signal on, nothing past
+        // its ExecuteCommandLists2X.
+        assert_eq!(at(&FUNCTIONS, 0x70), signal as *const () as usize);
+        assert_eq!(at(&FUNCTIONS, 0xb8), signal_x as *const () as usize);
+        assert_ne!(at(&FUNCTIONS, 0x128), wait_x as *const () as usize);
+    }
+
+    /// SignalX moves its fence as Signal does.
+    #[test]
+    fn signal_x_sets_its_fence() {
+        let null = std::ptr::null();
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        let mut q = null;
+        assert_eq!(create(null, &desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        let mut fence = null;
+        assert_eq!(crate::fence::create(null, 0, 0, &crate::fence::FENCE_IIDS[0], &mut fence), S_OK);
+        assert_eq!(signal_x(q, fence, 11, 0), S_OK);
+        assert_eq!(crate::fence::completed(fence), 11);
+        assert_eq!(signal_x(q, null, 1, 0), E_INVALIDARG);
     }
 }

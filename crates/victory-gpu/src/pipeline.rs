@@ -359,6 +359,197 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
         .is_some_and(|programs| programs.iter().any(victory_shader::spill::is_spilled))
 }
 
+/// The title's compute programs that pose, deform or unpack geometry for
+/// the ray-tracing structures only, by container hash: the 41 programs of
+/// that library in its shader archive, as found by ZigZagBoi1/ScarlettPort
+/// pull request #399 (`SCARLETT_BVH_INPUT_SKIP`; hashes are the first 8
+/// bytes of the container's BLAKE3, as ours). A reader census there found
+/// nothing but the builder's stages naming what they write. Our own
+/// `82a2ad6d07417d36` note (`crate::picked`) is one of them.
+#[cfg(windows)]
+const BVH_INPUTS: [&str; 41] = [
+    "023439f44041b689",
+    "1a77e876755eff12",
+    "207bf7d2f14a87e6",
+    "2cb480030989538a",
+    "3cf39f4495b908d0",
+    "409e2cddc90b6d0d",
+    "4518151afe8c6c09",
+    "60b09004fef7f2f1",
+    "64fe9fa3cb71d57f",
+    "6b39336022e5e663",
+    "71ab19b0a4669299",
+    "75bd00da58a1615c",
+    "77edaab306206e9a",
+    "81dc252c4d183e30",
+    "822e62ded676ef45",
+    "827b309e779552d7",
+    "82a2ad6d07417d36",
+    "878933b499cfa14d",
+    "8f9eb68d0c6dd5cf",
+    "904e7a51e3fab26c",
+    "90a0692af4320129",
+    "952fd529dd779b27",
+    "96d1ef386a0ddcfb",
+    "9db486cee396e315",
+    "9ffcaff533995118",
+    "a567b9ef845fb680",
+    "aff8936db59182b7",
+    "b5a672a450b321e2",
+    "b8e420aac4197681",
+    "c7213dc64c67638b",
+    "c7aef9c89f12051f",
+    "c968414adaaeb93d",
+    "ca2c77616107b128",
+    "cb90a66c7fe122aa",
+    "cd34b8dd52ee5c0c",
+    "ced45910ad577dcb",
+    "d28b4922384831fe",
+    "d3022ba8427bc72c",
+    "dd24ff46af3ae6ee",
+    "e06a21f3cea46973",
+    "f16876929fa64f9f",
+];
+
+/// What a compute container is to [`bvh_input_skipped`]: 0 none of its
+/// concern; 1 a program that only feeds the structure builder; 2 the hair's
+/// geometry for the structures (`bvh_skinning_smh`'s `CSGenerateHairVB`),
+/// which the sun's shadow-mask tiles with hair read too (edsuuu/VI-BR-PORT
+/// b120167f8: left out, blocky orange hair in the prison window), so only
+/// `VICTORY_BVH_INPUT_SKIP=2` leaves it out.
+///
+/// Known by name as well as by hash: the container holds its entry point's
+/// name, and all 30 entry points named `CSComputeSkinning*` in the title's
+/// shader file are `bvh_skinning`'s (VI-BR-PORT 1556de820). The picture's
+/// own skinning (`CS_PedStandardSkinning*`, `CS_PosOnlyLodSkinning*`, the
+/// cloth's `computeclothSkinning`) never counts, whatever its hash.
+#[cfg(windows)]
+fn bvh_input_kind(stage: &str, hash: &str, container: &[u8]) -> u8 {
+    let has = |name: &[u8]| container.windows(name.len()).any(|w| w == name);
+    if stage != "compute" {
+        return 0;
+    }
+    if [&b"CS_PedStandardSkinning"[..], b"CS_PosOnlyLodSkinning", b"computeclothSkinning"].into_iter().any(has) {
+        return 0;
+    }
+    if has(b"CSGenerateHairVB") {
+        return 2;
+    }
+    u8::from(has(b"CSComputeSkinning") || BVH_INPUTS.contains(&hash))
+}
+
+/// Dispatches [`bvh_input_skipped`] left out since the last
+/// [`take_bvh_input_skipped`].
+#[cfg(windows)]
+static BVH_INPUT_SKIPPED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The dispatches [`bvh_input_skipped`] left out since the last call.
+#[cfg(windows)]
+pub(crate) fn take_bvh_input_skipped() -> u64 {
+    BVH_INPUT_SKIPPED.swap(0, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether the structure builder may run at all (`VICTORY_BVH_BUILDER=1`).
+#[cfg(windows)]
+fn builder_asked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1"))
+}
+
+/// `VICTORY_BVH_INPUT_SKIP`: unset or `0` off (the default), `1` the
+/// programs that only feed the structure builder, `2` the hair's geometry
+/// too ([`bvh_input_kind`]).
+#[cfg(windows)]
+fn bvh_input_level() -> u8 {
+    static LEVEL: OnceLock<u8> = OnceLock::new();
+    *LEVEL.get_or_init(|| {
+        let asked = std::env::var("VICTORY_BVH_INPUT_SKIP").unwrap_or_default();
+        let level = match asked.trim() {
+            "" | "0" => 0,
+            "1" => 1,
+            "2" => 2,
+            other => {
+                tracing::warn!(value = other, "VICTORY_BVH_INPUT_SKIP: expected 0, 1 or 2; off");
+                0
+            }
+        };
+        if level > 0 && builder_asked() {
+            tracing::info!("VICTORY_BVH_INPUT_SKIP: the structure builder may run (VICTORY_BVH_BUILDER=1), its inputs are made");
+            return 0;
+        }
+        level
+    })
+}
+
+/// Whether a dispatch (direct or indirect) of `this` is left out because
+/// what it writes only feeds the ray-tracing structure builder, which is
+/// off (`VICTORY_BVH_BUILDER` is not `1`): `VICTORY_BVH_INPUT_SKIP=1|2`
+/// (off by default; also a switch of `VICTORY_AB`, on there at level 1
+/// unless the variable asks for 2). Reimplemented after
+/// ZigZagBoi1/ScarlettPort #399 and edsuuu/VI-BR-PORT ab4571df0.
+///
+/// What it saves us is mostly the submitting thread's: such a dispatch is
+/// never bound, so its buffers are not refreshed, and the 4.6 MB a frame
+/// that `82a2ad6d07417d36` writes alone are not compared, fetched or merged
+/// back. Measured elsewhere: ScarlettPort, RTX 3060, the cell, 45-90
+/// dispatches a frame left out, median frame 126 -> 74 ms (a runtime the
+/// card limits); VI-BR-PORT, the `CSComputeSkinning*` part only, opening
+/// cutscene 6.8 -> 10.2 fps. Not measured here yet.
+///
+/// The structures are not built while the builder is off, so what walks
+/// them sees no more and no less without these programs; with
+/// `VICTORY_BVH_NO_HIT=1` every walk misses anyway.
+#[cfg(windows)]
+pub(crate) fn bvh_input_skipped(this: This) -> bool {
+    if this.is_null() {
+        return false;
+    }
+    let kind = pipeline(this).bvh_input;
+    if kind == 0 {
+        return false;
+    }
+    let level = bvh_input_level();
+    // (With the builder allowed `VICTORY_AB` cannot turn this on.)
+    #[cfg(feature = "diagnostics")]
+    let level = match crate::ab::pick("VICTORY_BVH_INPUT_SKIP") {
+        Some(true) if !builder_asked() => level.max(1),
+        Some(_) => 0,
+        None => level,
+    };
+    if kind > level {
+        return false;
+    }
+    BVH_INPUT_SKIPPED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::info!(
+            level,
+            "VICTORY_BVH_INPUT_SKIP: dispatches of programs that only feed the ray-tracing structure builder are left out (the builder is off)"
+        );
+    }
+    true
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn bvh_inputs_are_known_by_name_and_hash() {
+    let skin = b"..\0CSComputeSkinningRigidVelocity_1c34db0a_Wrapped\0..";
+    assert_eq!(bvh_input_kind("compute", "0000000000000000", skin), 1);
+    assert_eq!(bvh_input_kind("vertex", "0000000000000000", skin), 0, "compute programs only");
+    assert_eq!(bvh_input_kind("compute", "82a2ad6d07417d36", b"anything"), 1);
+    assert_eq!(bvh_input_kind("compute", "82a2ad6d07417d37", b"anything"), 0);
+    assert_eq!(bvh_input_kind("compute", "0000000000000000", b"..CSGenerateHairVB_00ff.."), 2);
+    // The picture's own skinning, even under a listed hash.
+    assert_eq!(bvh_input_kind("compute", "0000000000000000", b"..\0CS_PedStandardSkinning_3_00aa11bb_Wrapped\0.."), 0);
+    assert_eq!(bvh_input_kind("compute", "82a2ad6d07417d36", b"CS_PosOnlyLodSkinning_1"), 0);
+    assert_eq!(bvh_input_kind("compute", "0000000000000000", b"computeclothSkinning"), 0);
+    assert!(BVH_INPUTS.iter().all(|h| h.len() == 16 && h.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())));
+    let mut sorted = BVH_INPUTS.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    assert_eq!(sorted.len(), BVH_INPUTS.len(), "no hash twice");
+}
+
 /// `VICTORY_BVH_QUARANTINE=1`: what the structure builder's stages store
 /// stays in the host's copies and is not copied back into title memory. A
 /// check for a first run of the whole builder: a stage that stores where
@@ -487,6 +678,10 @@ struct Pipeline {
     /// One of the ray-tracing structure builder's ([`Builder`]).
     #[cfg(windows)]
     builder: bool,
+    /// What it is to [`bvh_input_skipped`] ([`bvh_input_kind`], the most of
+    /// its shaders').
+    #[cfg(windows)]
+    bvh_input: u8,
 }
 const _: () = assert!(offset_of!(Pipeline, packet) == 0x10);
 
@@ -669,6 +864,8 @@ fn hand_out(
         host,
         #[cfg(windows)]
         builder,
+        #[cfg(windows)]
+        bvh_input: shaders.iter().map(|s| bvh_input_kind(s.stage, &s.hash, &s.container)).max().unwrap_or(0),
         shaders,
         bound: std::sync::atomic::AtomicBool::new(false),
     });

@@ -56,6 +56,12 @@ fn threads() -> usize {
     })
 }
 
+/// Whether what lands in views of the title's pages goes through a view of
+/// ours (`VICTORY_LAND_BESIDE`, on by default) with landing on threads.
+pub(crate) fn beside() -> bool {
+    on() && beside_on()
+}
+
 /// Whether views of the title's pages are written through one of ours.
 fn beside_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();

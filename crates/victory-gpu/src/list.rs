@@ -1106,6 +1106,8 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
             } else {
                 host(b.second as This)? as u64
             },
+            // (The title's flags are not the host's: see [`host_flags`].)
+            flags: host_flags(b.flags),
             ..*b
         }),
         2 => Some(Barrier {
@@ -1120,10 +1122,22 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
                     None => host(b.first)?,
                 }
             },
+            flags: host_flags(b.flags),
             ..*b
         }),
         _ => None,
     }
+}
+
+/// The flags of an aliasing or unordered access barrier as the host takes
+/// them: none. The console has a flag of its own (0x10000, the barrier
+/// does not flush the pipeline) that the host does not know, and the host
+/// splits only transitions (begin-only and end-only are invalid on other
+/// barriers): passed on, the host's runtime may reject the barrier, and
+/// the order it stands for is lost. A split barrier of another kind is one
+/// whole barrier at each half here, which orders at least as much.
+const fn host_flags(_title: u32) -> u32 {
+    0
 }
 
 /// An unordered access barrier on every resource: earlier shader writes
@@ -1756,6 +1770,93 @@ extern "system" fn clear_rtv(
     let _ = (this, handle, color, count, rects);
 }
 
+/// `ClearUnorderedAccessViewUint(gpu handle, cpu handle, resource, values,
+/// count, rects)` (0x1a8, the float form 0x1b0): the title's clears of
+/// buffers and textures that shaders write (title+0x72f4 calls the first;
+/// before, both were unwritten slots and every such clear was lost: counters
+/// and accumulations went on from what the last frame left). The view is
+/// the one the CPU handle's record names (else the GPU handle's).
+/// `VICTORY_UAV_CLEAR=0`: dropped, as before.
+pub(crate) extern "system" fn clear_uav_uint(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    clear_uav(this, gpu, cpu, resource, values, count, rects, false);
+}
+
+pub(crate) extern "system" fn clear_uav_float(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    clear_uav(this, gpu, cpu, resource, values, count, rects, true);
+}
+
+/// Whether the title's clears of unordered access views are done
+/// (`VICTORY_UAV_CLEAR=0`: dropped, as before; `VICTORY_AB` may flip it).
+pub(crate) fn uav_clears() -> bool {
+    #[cfg(windows)]
+    {
+        crate::toggled!("VICTORY_UAV_CLEAR")
+    }
+    #[cfg(not(windows))]
+    true
+}
+
+/// The view a clear of unordered access names: the record at the CPU
+/// handle, else at the GPU handle (title slots both).
+fn clear_view_of(gpu: u64, cpu: u64) -> Option<crate::descriptor::View> {
+    crate::descriptor::view(cpu).or_else(|| crate::descriptor::view(gpu))
+}
+
+#[allow(clippy::too_many_arguments)] // the methods' own, and which of them
+fn clear_uav(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    _resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    rects: *const Rect,
+    float: bool,
+) {
+    // SAFETY: the title passes four values (null is tolerated).
+    let Some(&values) = (unsafe { values.as_ref() }) else {
+        return;
+    };
+    if !uav_clears() {
+        return;
+    }
+    #[cfg(windows)]
+    {
+        let Some(view) = clear_view_of(gpu, cpu) else {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!("a clear of unordered access whose descriptor holds no view of ours: dropped"));
+            return;
+        };
+        let rects: &[windows::Win32::Foundation::RECT] = if count > 0 && !rects.is_null() {
+            // SAFETY: the title passes `count` rectangles, laid out as the host's.
+            unsafe { std::slice::from_raw_parts(rects.cast(), count as usize) }
+        } else {
+            &[]
+        };
+        with_state(this, |list, s| {
+            s.clear_unordered(list, &view, values, float, rects);
+        });
+    }
+    #[cfg(not(windows))]
+    let _ = (this, gpu, cpu, values, count, rects, float);
+}
+
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
 /// flags: 1 depth, 2 stencil.
 extern "system" fn clear_dsv(
@@ -1926,6 +2027,17 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// (Arguments may be what earlier shaders wrote from here on:
 /// `State::synced`.)
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    // Whether it writes the GPU's cache back (a point the CPU may count on).
+    crate::coherency::list_sync(flags, address, size);
+    // The landings kept until a write-back (`crate::landdefer`): this
+    // list asks for one.
+    #[cfg(windows)]
+    if crate::landdefer::asked()
+        && crate::coherency::of_sync(flags, address, size) != crate::coherency::Writeback::None
+        && let Some(list) = host_list(this)
+    {
+        list.note_write_back();
+    }
     #[cfg(windows)]
     {
         with_state(this, |_, state| state.synced());
@@ -2124,7 +2236,8 @@ mod state {
         });
     }
     /// `(count, handles, one range, depth)`: with one range, the handles
-    /// follow the first at the render target view size (128 bytes).
+    /// follow the first at the console's render target view size
+    /// ([`crate::descriptor::RTV_STRIDE`], 112 bytes).
     pub(super) extern "system" fn targets(
         this: This,
         count: u32,
@@ -2135,7 +2248,7 @@ mod state {
         let handles: Vec<u64> = if one_range != 0 && !handles.is_null() {
             // SAFETY: the title passes the first handle.
             let first = unsafe { *handles };
-            (0..u64::from(count)).map(|i| first + 128 * i).collect()
+            (0..u64::from(count)).map(|i| first + crate::descriptor::RTV_STRIDE * i).collect()
         } else {
             items(handles, count).to_vec()
         };
@@ -2334,6 +2447,9 @@ pub(crate) struct ValueWait {
     comparison: u32,
     reference: u64,
     wide: bool,
+    /// The bits of the value compared (the 32-bit wait's mask, ANDed with
+    /// the value first; all of them for the 64-bit wait, which has none).
+    mask: u64,
 }
 
 impl ValueWait {
@@ -2396,9 +2512,9 @@ impl ValueWait {
     /// for a 32-bit wait).
     pub(crate) fn holds_for(&self, value: u64) -> bool {
         let (value, reference) = if self.wide {
-            (value, self.reference)
+            (value & self.mask, self.reference)
         } else {
-            (value & 0xFFFF_FFFF, self.reference & 0xFFFF_FFFF)
+            (value & self.mask & 0xFFFF_FFFF, self.reference & 0xFFFF_FFFF)
         };
         match self.comparison {
             1 => false,
@@ -2457,12 +2573,13 @@ pub(crate) fn waits_by_list(lists: &[This]) -> Vec<Vec<ValueWait>> {
     by
 }
 
-fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool) {
+fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: bool, mask: u64) {
     let wait = ValueWait {
         address,
         comparison,
         reference,
         wide,
+        mask,
     };
     static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 12 {
@@ -2495,11 +2612,17 @@ fn wait_for(this: This, address: u64, comparison: u32, reference: u64, wide: boo
         .unwrap_or_else(|e| e.into_inner())
         .push((this as usize, wait));
 }
-extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, false);
+/// `Wait32BitValueX(address, comparison, reference, mask, flags)`: met when
+/// the value ANDed with `mask` compares as asked with `reference` (the
+/// mask was left out before: a wait on some bits of a word compared all of
+/// them). The reference is 32 bits; the register's upper half is not the
+/// title's.
+extern "system" fn wait_value(this: This, address: u64, comparison: u32, reference: u64, mask: u32) {
+    wait_for(this, address, comparison, reference & 0xFFFF_FFFF, false, u64::from(mask));
 }
+/// `Wait64BitValueX(address, comparison, reference, flags)`: no mask.
 extern "system" fn wait_value64(this: This, address: u64, comparison: u32, reference: u64) {
-    wait_for(this, address, comparison, reference, true);
+    wait_for(this, address, comparison, reference, true, u64::MAX);
 }
 
 /// The enhanced barriers `(group count, groups)`: buffer, texture and
@@ -2531,14 +2654,32 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     let _ = (this, count);
 }
 
+/// A bottom-of-pipe value write with `flush` flags that write the GPU's L2
+/// back: the list asks for a write-back (`crate::landdefer`).
+fn value_flush(this: This, flush: u32) {
+    #[cfg(windows)]
+    if crate::landdefer::asked()
+        && crate::coherency::of_flush(flush) != crate::coherency::Writeback::None
+        && let Some(list) = host_list(this)
+    {
+        list.note_write_back();
+    }
+    #[cfg(not(windows))]
+    let _ = (this, flush);
+}
+
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
-/// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
-extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+/// GPU timestamp instead (64-bit form), flag 2 the system timestamp. The
+/// flush flags say whether the GPU's cache is written back before the value
+/// (`crate::coherency`, counted).
+extern "system" fn write32(this: This, address: u64, value: u32, flush: u32, _flags: u32) {
+    crate::coherency::value_write(flush);
+    value_flush(this, flush);
     defer_write(this, address, Written::Value(u64::from(value)), 4);
     value_written(this, address, u64::from(value));
 }
-extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+extern "system" fn write64(this: This, address: u64, value: u64, flush: u32, flags: u32) {
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {
@@ -2546,6 +2687,10 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
         SYSTEM_TIMESTAMP => Written::SystemTimestamp,
         _ => Written::Value(value),
     };
+    if matches!(what, Written::Value(_)) {
+        crate::coherency::value_write(flush);
+        value_flush(this, flush);
+    }
     defer_write(this, address, what, 8);
     if let Written::Value(value) = what {
         value_written(this, address, value);
@@ -2626,7 +2771,9 @@ fn defer_write(this: This, address: u64, what: Written, bytes: usize) {
 /// layout): IUnknown 3, object 4, device child 1, list 1, graphics list 96
 /// (59 as on PC, then console ones), then versions 1-6 (6 + 1 + 1 + 11 + 3
 /// + 13): 140 slots.
-const METHODS: [(usize, *const ()); 52] = [
+const METHODS: [(usize, *const ()); 54] = [
+    (53, clear_uav_uint as *const ()),            // 0x1a8
+    (54, clear_uav_float as *const ()),           // 0x1b0
     (0, list_query as *const ()),
     (2, list_release as *const ()),
     (7, object::parent_device as *const ()),      // 0x38
@@ -2850,6 +2997,57 @@ mod tests {
         let release = |o: This| slot::<extern "system" fn(This) -> u32>(o, 0x10)(o);
         assert_eq!(release(list), 0);
         assert_eq!(release(allocator), 0);
+    }
+
+    /// A 32-bit wait compares the masked value; a 64-bit one all of it.
+    #[test]
+    fn a_32_bit_wait_compares_the_masked_value() {
+        const EQUAL: u32 = 3;
+        const GREATER_EQUAL: u32 = 7;
+        let wait = |comparison, reference, mask, wide| ValueWait { address: 0, comparison, reference, wide, mask };
+        // The low byte of a word that holds flags above it.
+        let low = wait(EQUAL, 0x2a, 0xff, false);
+        assert!(low.holds_for(0x1234_562a));
+        assert!(!low.holds_for(0x1234_562b));
+        // Without the mask the flags kept it from ever being met.
+        assert!(!wait(EQUAL, 0x2a, u64::from(u32::MAX), false).holds_for(0x1234_562a));
+        // A bit set: met once the bit is.
+        let bit = wait(GREATER_EQUAL, 0x10, 0x10, false);
+        assert!(!bit.holds_for(0xef) && bit.holds_for(0x10));
+        // The upper half of the register is not the title's reference.
+        let upper = wait(EQUAL, 7, u64::from(u32::MAX), false);
+        assert!(upper.holds_for(0xdead_0000_0000_0007));
+        assert!(wait(GREATER_EQUAL, 1 << 40, u64::MAX, true).holds_for(1 << 41));
+    }
+
+    /// The clears of unordered access views have their slots, in both
+    /// layouts (below the two the newer one adds) and in the tables of
+    /// lists whose calls are written down.
+    #[cfg(windows)]
+    #[test]
+    fn clears_of_unordered_access_have_their_slots() {
+        for t in [&LIST_FUNCTIONS, &NEWER_LIST_FUNCTIONS] {
+            assert_eq!(t.0[0x1a8 / 8] as usize, clear_uav_uint as *const () as usize);
+            assert_eq!(t.0[0x1b0 / 8] as usize, clear_uav_float as *const () as usize);
+            assert_eq!(t.0[0x1a0 / 8] as usize, clear_rtv as *const () as usize);
+        }
+        for t in [&THIN_FUNCTIONS, &NEWER_THIN_FUNCTIONS] {
+            let (uint, float) = (t.0[0x1a8 / 8] as usize, t.0[0x1b0 / 8] as usize);
+            assert!(uint != clear_uav_uint as *const () as usize && float != uint);
+        }
+        // Wait32BitValueX keeps its place (0x248 newer, 0x238 older).
+        assert_eq!(NEWER_LIST_FUNCTIONS.0[0x248 / 8] as usize, wait_value as *const () as usize);
+        assert_eq!(LIST_FUNCTIONS.0[0x238 / 8] as usize, wait_value as *const () as usize);
+    }
+
+    /// Aliasing and unordered access barriers reach the host without the
+    /// console's flags.
+    #[test]
+    fn barriers_reach_the_host_without_console_flags() {
+        const PREVENT_PIPELINE_FLUSH: u32 = 0x1_0000;
+        assert_eq!(host_flags(PREVENT_PIPELINE_FLUSH), 0);
+        assert_eq!(host_flags(1), 0);
+        assert_eq!(host_flags(PREVENT_PIPELINE_FLUSH | 2), 0);
     }
 
     /// An offset near `u64::MAX` must not overflow and write outside the

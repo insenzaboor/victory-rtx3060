@@ -574,7 +574,7 @@ plain! {
     EXECUTE_INDIRECT execute_indirect = super::execute_indirect, (signature: This, max: u32, arguments: This, offset: u64, count: This, count_offset: u64);
     WRITE32 write32 = super::write32, (address: u64, value: u32, flush: u32, flags: u32);
     WRITE64 write64 = super::write64, (address: u64, value: u64, flush: u32, flags: u32);
-    WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u64);
+    WAIT_VALUE wait_value = super::wait_value, (address: u64, comparison: u32, reference: u64, mask: u32);
     WAIT_VALUE64 wait_value64 = super::wait_value64, (address: u64, comparison: u32, reference: u64);
     SYNC sync = super::sync, (flags: u32, control: u32, address: u64, size: u64);
 }
@@ -599,6 +599,11 @@ const TARGETS: u64 = after(13);
 const CLEAR_RTV: u64 = after(14);
 const CLEAR_DSV: u64 = after(15);
 const COPY_TEXTURE: u64 = after(16);
+const CLEAR_UAV: u64 = after(17);
+
+/// Words of a view slot's record kept for a clear of unordered access (its
+/// first 16 bytes: the tag and the two words of a record of ours).
+const VIEW_RECORD: usize = 2;
 
 /// The bytes of `count` things at `items` (none if null).
 fn bytes_of<'a, T>(items: *const T, count: usize) -> &'a [u8] {
@@ -730,8 +735,10 @@ extern "system" fn targets(this: This, count: u32, handles: *const u64, one_rang
     let mut present = 0u64;
     for i in 0..count {
         // SAFETY: the title passes `count` handles, or the first of a range
-        // of views of 128 bytes.
-        let handle = unsafe { if one_range != 0 { *handles + 128 * i as u64 } else { *handles.add(i) } };
+        // of views at the console's render target view size.
+        let handle = unsafe {
+            if one_range != 0 { *handles + crate::descriptor::RTV_STRIDE * i as u64 } else { *handles.add(i) }
+        };
         present |= u64::from(handle != 0) << i;
         records[i * RECORD..(i + 1) * RECORD].copy_from_slice(&record(handle));
     }
@@ -774,6 +781,49 @@ extern "system" fn clear_dsv(
         &[u64::from(count), u64::from(flags) | u64::from(stencil) << 32, Word::word(depth)],
         &[bytes_of(view.as_ptr(), RECORD), bytes_of(rects, count as usize)],
     );
+}
+/// A clear of unordered access, written down with the record its handles
+/// hold now (the CPU handle's, else the GPU handle's): the slot may be
+/// written again before the list is translated.
+#[allow(clippy::too_many_arguments)] // the methods' own, and which of them
+fn clear_uav(this: This, gpu: u64, cpu: u64, values: *const [u32; 4], count: u32, rects: *const Rect, float: bool) {
+    if values.is_null() {
+        return;
+    }
+    let handle = if crate::descriptor::record_at(cpu).is_some() { cpu } else { gpu };
+    let mut view = [0u64; VIEW_RECORD];
+    if handle != 0 {
+        // SAFETY: a view slot the title passes (32 bytes).
+        unsafe { std::ptr::copy_nonoverlapping(handle as *const u8, view.as_mut_ptr().cast(), 16) };
+    }
+    let count = if rects.is_null() { 0 } else { count };
+    front(this).put_with(
+        CLEAR_UAV,
+        &[u64::from(count) | u64::from(float) << 32],
+        &[bytes_of(view.as_ptr(), VIEW_RECORD), bytes_of(values, 1), bytes_of(rects, count as usize)],
+    );
+}
+extern "system" fn clear_uav_uint(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    _resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    clear_uav(this, gpu, cpu, values, count, rects, false);
+}
+extern "system" fn clear_uav_float(
+    this: This,
+    gpu: u64,
+    cpu: u64,
+    _resource: This,
+    values: *const [u32; 4],
+    count: u32,
+    rects: *const Rect,
+) {
+    clear_uav(this, gpu, cpu, values, count, rects, true);
 }
 extern "system" fn copy_texture_region(
     this: This,
@@ -901,6 +951,13 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                     at(w, 3 + RECORD, n),
                 );
             }
+            CLEAR_UAV => {
+                let record = w[1..].as_ptr() as u64;
+                let values: *const [u32; 4] = at_or(w, 1 + VIEW_RECORD);
+                let rects = at(w, 1 + VIEW_RECORD + 2, n & 0xffff_ffff);
+                let clear = if w[0] >> 32 != 0 { super::clear_uav_float } else { super::clear_uav_uint };
+                clear(list, 0, record, std::ptr::null(), values, (n & 0xffff_ffff) as u32, rects);
+            }
             COPY_TEXTURE => {
                 let step = size_of::<CopyLocation>().div_ceil(8);
                 let boxed = (w[1] >> 32) as usize;
@@ -937,7 +994,9 @@ pub(super) const fn table(newer: bool) -> [*const (); 160] {
     f
 }
 
-const MINE: [(usize, *const ()); 50] = [
+const MINE: [(usize, *const ()); 52] = [
+    (53, clear_uav_uint as *const ()),
+    (54, clear_uav_float as *const ()),
     (9, list_close as *const ()),
     (10, list_reset as *const ()),
     (12, draw as *const ()),

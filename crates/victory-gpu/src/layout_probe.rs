@@ -855,7 +855,21 @@ pub fn title_allocated_coded(origin: Origin, at: usize, len: usize, attributes: 
         return;
     }
     PROBE.allocated(origin, at, len as u64, MemType::Coded, false);
-    PROBE.coded(origin, xalloc_code(attributes), len as u64);
+    // `XMemAllocatePhysicalPages` takes XMem flags (2 MiB clusters, the
+    // bandwidth class), not `XMemAlloc` attributes: no memory type there.
+    if origin != Origin::PhysicalPages {
+        PROBE.coded(origin, xalloc_code(attributes), len as u64);
+    }
+}
+
+/// The title replaced part of a reservation (a placeholder) or committed
+/// part of one with the console protection `protect`: its pages have that
+/// type from now on.
+pub fn title_retyped(at: usize, len: usize, protect: u32) {
+    if !on() || at == 0 {
+        return;
+    }
+    PROBE.mark_type(at, len, crate::memtypes::class_of_protect(protect));
 }
 
 /// The device made a heap or resource over `[at, at + len)` of D3D12 heap
@@ -1222,7 +1236,8 @@ fn allocation_lines(v: &[u64], all: bool) -> Vec<String> {
             .filter(|&c| v[CODES + (o * 16 + c) * 2] > 0)
             .map(|c| {
                 format!(
-                    "code {c}: {}x {}",
+                    "code {c} ({}): {}x {}",
+                    crate::memtypes::xalloc_type_name(c as u8),
                     v[CODES + (o * 16 + c) * 2],
                     mb(v[CODES + (o * 16 + c) * 2 + 1])
                 )
@@ -1821,7 +1836,7 @@ mod tests {
         assert!(text.contains("SUMMARY of the run, 10 frames"), "{text}");
         assert!(text.contains("allocations, XMemVirtualAlloc commit: 1 of 300.0 MB: >=256M write-combined 1x 300.0 MB"), "{text}");
         assert!(
-            text.contains("XALLOC memory-type codes: code 3: 1x"),
+            text.contains("XALLOC memory-type codes: code 3 (graphics, cached, coherent): 1x"),
             "{text}"
         );
         assert!(text.contains("GPU bits: 0x1800: 1x 300.0 MB"), "{text}");

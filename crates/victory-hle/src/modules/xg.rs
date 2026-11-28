@@ -7,6 +7,10 @@
 //! `XGSuggestSwizzleMode` and calls these computer methods: Release (0x08),
 //! the layout (0x10), copies into (0x40) and out of (0x48) a subresource,
 //! and the 64 KiB tiling (0x50). The other slots log and fail.
+//!
+//! What the title reads is checked field by field against the console's
+//! library on Series S in `xg_corpus_tests.rs` (a local reference corpus;
+//! the test skips without it).
 #![allow(non_snake_case)]
 // Title code passes pointers the real library would trust.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -42,29 +46,32 @@ const _: () = assert!(size_of::<ResourceDesc>() == 0x38);
 
 const SWIZZLED: u32 = 0x100;
 const ROW_MAJOR: u32 = 1;
-const ALLOW_RENDER_TARGET: u32 = 1;
+/// `64KB_UNDEFINED_SWIZZLE`: a reserved (tiled) resource, mode left open.
+const RESERVED: u32 = 2;
 const ALLOW_DEPTH_STENCIL: u32 = 2;
+/// No HTILE plane for a depth target.
+const DENY_HTILE: u32 = 0x8000_0000;
 const TEXTURE_1D: u32 = 2;
 const TEXTURE_3D: u32 = 4;
 
-/// The mode the console's library picks for a description: linear for 1D,
-/// the XOR render and depth modes for targets, else 4 KiB standard
-/// (`.ttpf` textures without a mode of their own use it).
-///
-/// shortcut: the rule of the library's older optimal-mode function (any
-/// size, 2D, 3D and cubes alike); `XGSuggestSwizzleMode` itself is newer
-/// than every copy we could check. Revisit if streamed textures come out
-/// scrambled.
+/// The mode the console's library picks for a description that leaves it
+/// open (layout 0, or 2 for a reserved resource):
+/// [`victory_formats::texture::suggested_swizzle`].
 fn suggested(desc: &ResourceDesc) -> Swizzle {
-    if desc.dimension == TEXTURE_1D {
-        Swizzle::LINEAR
-    } else if desc.flags & ALLOW_DEPTH_STENCIL != 0 {
-        Swizzle::SW_64KB_Z_X
-    } else if desc.flags & ALLOW_RENDER_TARGET != 0 {
-        Swizzle::SW_64KB_R_X
-    } else {
-        Swizzle::SW_4KB_S
-    }
+    let dimension = match desc.dimension {
+        TEXTURE_1D => Dimension::Tex1d,
+        TEXTURE_3D => Dimension::Tex3d,
+        _ => Dimension::Tex2d,
+    };
+    victory_formats::texture::suggested_swizzle(
+        dimension,
+        desc.format,
+        u32::try_from(desc.width).unwrap_or(u32::MAX),
+        desc.height,
+        desc.samples.max(1),
+        desc.flags,
+        desc.layout == RESERVED,
+    )
 }
 
 /// `(desc, flags, out layout)`; the title passes flags 0 and puts the
@@ -142,7 +149,7 @@ fn texture(desc: &ResourceDesc) -> Option<Texture> {
         _ => return None,
     };
     let swizzle = match desc.layout {
-        0 => suggested(desc),
+        0 | RESERVED => suggested(desc),
         ROW_MAJOR => Swizzle::LINEAR,
         l if l & !0xff == SWIZZLED => Swizzle(l & 0xff),
         _ => return None,
@@ -219,14 +226,13 @@ const _: () = assert!(size_of::<MipOut>() == 0x70);
 const _: () = assert!(size_of::<PlaneOut>() == 0x6c8);
 const _: () = assert!(size_of::<LayoutOut>() == 0x1b40);
 
-/// The mode a tail mip is reported in: the 256-byte one of its kind (3 for
-/// the render kind, which GFX10 lacks), the depth mode itself.
-fn tail_swizzle(swizzle: Swizzle) -> u32 {
-    match swizzle.0 {
-        2 | 6 | 10 | 18 | 22 | 26 => Swizzle::SW_256B_D.0,
-        23 | 27 => 3,
-        24 => swizzle.0,
-        _ => Swizzle::SW_256B_S.0,
+/// Bank rotation the console reports for the 64 KiB pipe-XOR modes
+/// (`_X`) on Series S: address bits 13-15, 8 KiB a slice. Others have none.
+fn bank_rotation(swizzle: Swizzle) -> [u64; 2] {
+    if (24..=27).contains(&swizzle.0) {
+        [0xe000, 0x2000]
+    } else {
+        [0, 0]
     }
 }
 
@@ -245,6 +251,8 @@ fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize) -> MipOut {
         depth_or_array: if three_d { m.depth } else { array },
         samples: l.desc.samples,
         slice_depth: l.block[2],
+        swizzle: l.desc.swizzle.0,
+        bank_rotation: bank_rotation(l.desc.swizzle),
         ..MipOut::default()
     };
     let slice = u64::from(m.pitch) * u64::from(m.rows) * bpe;
@@ -255,21 +263,25 @@ fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize) -> MipOut {
             out.slice_size = slice * u64::from(l.desc.samples);
             out.size = out.slice_size * depth;
             out.alignment = l.alignment as u32;
-            out.swizzle = l.desc.swizzle.0;
         }
         Some(t) => {
             out.in_tail = 1;
             out.alignment = 256;
-            out.swizzle = tail_swizzle(l.desc.swizzle);
+            // Where in the tail block: by position always, and by offset
+            // too but in 3D (offset 0 there).
+            out.tail_position = t.x | t.y << 11;
             if l.thick {
-                // A 3D tail mip is placed by position, not by offset.
                 out.slice_size = l.alignment / u64::from(l.block[2]);
-                out.tail_position = t.x | t.y << 11;
+                out.size = out.slice_size * depth;
+            } else if three_d {
+                // A thin 3D tail mip: the whole tail block, once.
+                out.slice_size = l.alignment;
+                out.size = l.alignment;
             } else {
                 out.offset = u64::from(t.offset);
                 out.slice_size = slice;
+                out.size = slice;
             }
-            out.size = out.slice_size * depth;
         }
     }
     out
@@ -305,16 +317,19 @@ extern "system" fn layout(this: This, out: *mut LayoutOut) -> HRESULT {
     out.mips = c.mips;
     out.planes = c.texture.planes.len() as u32;
     out.dimension = c.desc.dimension;
-    // The library calls a depth plane "depth" only beside stencil or
-    // without mips.
-    let depth =
-        c.desc.flags & ALLOW_DEPTH_STENCIL != 0 && (c.texture.planes.len() > 1 || c.mips == 1);
+    // The library calls a depth plane "depth" only for depth use, beside
+    // stencil or without mips; without depth use, depth and stencil are
+    // its two-plane "luma" and "chroma".
+    let depth_use = c.desc.flags & ALLOW_DEPTH_STENCIL != 0;
+    let two = c.texture.planes.len() > 1;
+    let depth = depth_use && (two || c.mips == 1);
     for (plane, p) in out.plane.iter_mut().zip(&c.texture.planes) {
         let l = &p.layout;
-        plane.usage = match (p.stencil, depth) {
-            (true, _) => 8,
-            (false, true) => 7,
-            (false, false) => 1,
+        plane.usage = match (p.stencil, depth, two && !depth_use) {
+            (_, _, true) => 5 + u32::from(p.stencil),
+            (true, _, _) => 8,
+            (false, true, _) => 7,
+            (false, false, _) => 1,
         };
         plane.size = l.size;
         plane.slice_size = l.slice_size;
@@ -425,11 +440,14 @@ extern "system" fn copy_from(
     if tiled.is_null() || linear.is_null() {
         return E_INVALIDARG;
     }
-    let offset = c.texture.planes[plane as usize].offset as usize;
-    // SAFETY: the title's memory holds the whole texture and its rows.
+    // The console's library reads every plane from `tiled` itself, without
+    // the plane's offset (unlike copies in): a title that copies stencil
+    // out passes the plane's own address.
+    let len = a.layout.size as usize;
+    // SAFETY: the title's memory holds the plane and its rows.
     let (tiled, linear) = unsafe {
         (
-            std::slice::from_raw_parts(tiled.add(offset), a.tiled - offset),
+            std::slice::from_raw_parts(tiled, len),
             std::slice::from_raw_parts_mut(linear, a.linear),
         )
     };
@@ -462,11 +480,12 @@ const TILE: u64 = 64 << 10;
 
 /// `(total tiles, packed mips, tile shape in texels, in: room / out:
 /// count, first, subresource tilings)`, in 64 KiB tiles of plane 0, for 2D
-/// 64 KiB modes only (others fail, as on the console). The mip tail is the
-/// packed part, tile 0 of each slice; tilings list the standard mips of
-/// every slice in turn. With a tail the console's library lists two slices
-/// at most and zeroes all but the first; so do we (the title reads slice 0
-/// only).
+/// 64 KiB modes only: others fail as on the console (E_FAIL for smaller
+/// blocks and for depth with HTILE, E_NOTIMPL for 1D and 3D). The mip tail
+/// is the packed part, tile 0 of each slice; tilings list the standard
+/// mips of every slice in turn. With a tail we zero all but the first
+/// slice's. The console's library does too, except for a few slices it
+/// fills with another slice's numbers; the title reads slice 0 only.
 extern "system" fn tiling(
     this: This,
     tiles: *mut u32,
@@ -481,8 +500,17 @@ extern "system" fn tiling(
     if l.alignment != TILE {
         return E_FAIL;
     }
-    if l.thick {
+    if c.desc.dimension != 3 {
         return E_NOTIMPL;
+    }
+    // Depth with HTILE (single mip, HTILE not denied) has no tiling; the
+    // console refuses it as an argument when the resource is reserved.
+    if c.desc.flags & ALLOW_DEPTH_STENCIL != 0 && c.mips == 1 && c.desc.flags & DENY_HTILE == 0 {
+        return if c.desc.layout == RESERVED {
+            E_INVALIDARG
+        } else {
+            E_FAIL
+        };
     }
     let standard = l.first_tail_mip;
     let tail = standard < c.mips;
@@ -510,7 +538,7 @@ extern "system" fn tiling(
             *s = [l.block[0] * block, l.block[1] * block, l.block[2]];
         }
         if let Some(n) = count.as_mut() {
-            let slices = if tail { l.slices.min(2) } else { l.slices };
+            let slices = l.slices;
             let wanted = (standard * slices).saturating_sub(first).min(*n);
             for i in 0..wanted {
                 let (slice, mip) = ((first + i) / standard, (first + i) % standard);
@@ -539,7 +567,8 @@ extern "system" fn tiling(
 }
 
 /// Slot 0x30 `(plane, mip, x, y, z or slice, sample, bit position)`: an
-/// element's byte offset from the texture's start. The title reads
+/// element's byte offset from its plane's start (the console's library
+/// leaves the plane's offset out). The title reads
 /// texels of a 128x4 `4KB_S` texture on the CPU through it (title+0x5151c90);
 /// an error returned as an offset made it read wild memory. 0 if outside.
 extern "system" fn element_offset(
@@ -560,8 +589,9 @@ extern "system" fn element_offset(
         return 0;
     };
     let x = u32::try_from(x).unwrap_or(u32::MAX);
+    // From the plane's base, as the console's library counts it.
     match p.layout.offset(mip, x, y, z) {
-        Ok(at) => p.offset + at,
+        Ok(at) => at,
         Err(e) => {
             tracing::warn!(?e, mip, x, y, z, "texel outside its texture");
             0
@@ -607,6 +637,14 @@ pub(crate) fn module() -> HleModule {
         ],
     }
 }
+
+#[cfg(test)]
+#[path = "../../../victory-formats/tests/common/xg_corpus.rs"]
+mod xg_corpus;
+
+#[cfg(test)]
+#[path = "xg_corpus_tests.rs"]
+mod corpus_tests;
 
 #[cfg(test)]
 mod tests {
@@ -659,16 +697,63 @@ mod tests {
         let mut d = desc(256, 256, 1, 98, 0);
         assert_eq!(XGSuggestSwizzleMode(&d, 0, &mut out), S_OK);
         assert_eq!(out, 0x105);
-        d.flags = ALLOW_RENDER_TARGET;
+        d.flags = victory_formats::texture::ALLOW_RENDER_TARGET;
         XGSuggestSwizzleMode(&d, 0, &mut out);
         assert_eq!(out, 0x11b);
         d.flags = ALLOW_DEPTH_STENCIL;
         XGSuggestSwizzleMode(&d, 0, &mut out);
         assert_eq!(out, 0x118);
+        // Unordered access alone: 4 KiB XOR while mip 0 fits 64 KiB, else
+        // the render mode.
+        d.flags = 4;
+        XGSuggestSwizzleMode(&d, 0, &mut out);
+        assert_eq!(out, 0x115);
+        d.width = 1024;
+        XGSuggestSwizzleMode(&d, 0, &mut out);
+        assert_eq!(out, 0x11b);
+        // A reserved resource: 64 KiB display.
+        d.layout = RESERVED;
+        XGSuggestSwizzleMode(&d, 0, &mut out);
+        assert_eq!(out, 0x10a);
         // A 1D texture has no tiled layout, whatever its use.
         d.dimension = TEXTURE_1D;
         XGSuggestSwizzleMode(&d, 0, &mut out);
         assert_eq!(out, 0x100);
+    }
+
+    /// Depth and stencil without depth use: the library's "luma" and
+    /// "chroma" planes; copies out and element offsets count from the
+    /// plane's own start, copies in from the texture's.
+    #[test]
+    fn planes_are_addressed_as_the_console_does() {
+        let c = create(&desc(64, 64, 1, 20, 0x10a));
+        // SAFETY: plain data, filled by the call.
+        let mut l: Box<LayoutOut> = Box::new(unsafe { std::mem::zeroed() });
+        let get: extern "system" fn(This, *mut LayoutOut) -> HRESULT = slot(c, 2);
+        assert_eq!(get(c, &mut *l), S_OK);
+        assert_eq!((l.planes, l.plane[0].usage, l.plane[1].usage), (2, 5, 6));
+        assert_eq!(l.plane[1].offset, 65536);
+        type Offset = extern "system" fn(This, u32, u32, u64, u32, u32, u32, *mut u32) -> u64;
+        let offset: Offset = slot(c, 6);
+        assert_eq!(offset(c, 1, 0, 0, 0, 0, 0, std::ptr::null_mut()), 0);
+        type Into = extern "system" fn(This, *mut u8, u32, u32, *const u8, u32, u32) -> HRESULT;
+        type From = extern "system" fn(This, *mut u8, u32, u32, u32, *const u8, u32, u32) -> HRESULT;
+        let (into, from): (Into, From) = (slot(c, 8), slot(c, 9));
+        let mut tiled = vec![0u8; l.size as usize];
+        let stencil = vec![7u8; 64 * 64];
+        assert_eq!(into(c, tiled.as_mut_ptr(), 1, 0, stencil.as_ptr(), 64, 0), S_OK);
+        assert!(tiled[..65536].iter().all(|&b| b == 0));
+        assert_eq!(tiled[65536..].iter().filter(|&&b| b == 7).count(), 64 * 64);
+        let mut back = vec![0u8; 64 * 64];
+        assert_eq!(from(c, back.as_mut_ptr(), 1, 0, 0, tiled.as_ptr(), 64, 0), S_OK);
+        assert!(back.iter().all(|&b| b == 0), "read from the pointer given");
+        assert_eq!(from(c, back.as_mut_ptr(), 1, 0, 0, tiled[65536..].as_ptr(), 64, 0), S_OK);
+        assert_eq!(back, stencil);
+        assert_eq!(release(c), 0);
+        // A reserved texture has a layout: 64 KiB display.
+        let c = create(&desc(256, 256, 1, 28, RESERVED));
+        assert_eq!(computer(c).texture.planes[0].layout.desc.swizzle, Swizzle::SW_64KB_D);
+        assert_eq!(release(c), 0);
     }
 
     /// The title's calls: layout, then a copy in and out of each mip.

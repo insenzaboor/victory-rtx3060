@@ -3,8 +3,9 @@
 //!
 //! Descriptor sizes: views 32 bytes and samplers 16, the size of RDNA 2's
 //! image and sampler descriptors, so a title that copies descriptors itself
-//! moves whole ones. Render target and depth views are ours alone; 128 bytes
-//! leaves room for whatever stride a title assumes.
+//! moves whole ones. Render target and depth views hold records of ours, at
+//! the console's sizes (112 and 128 bytes), so a title that steps through
+//! them by those sizes finds each one.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use crate::object::{self, DESCRIPTOR_HEAP, E_INVALIDARG, HRESULT, Iid, Object, Table, This, guid};
@@ -73,7 +74,7 @@ pub(crate) fn heap<'a>(this: This) -> &'a Heap {
 impl Heap {
     /// Whether this is a sampler heap.
     pub(crate) fn samplers(&self) -> bool {
-        self.desc.kind == SAMPLERS
+        sampler_kind(self.desc.kind)
     }
 
     /// The host heap, made on first use from what the title wrote so far.
@@ -84,8 +85,7 @@ impl Heap {
         if let Some(h) = self.host.get() {
             return h.as_ref();
         }
-        if self.desc.flags & SHADER_VISIBLE == 0 || !matches!(self.desc.kind, VIEWS_KIND | SAMPLERS)
-        {
+        if self.desc.flags & SHADER_VISIBLE == 0 || !shader_kind(self.desc.kind) {
             return None;
         }
         let mut pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -970,9 +970,31 @@ impl Drop for Heap {
 }
 
 /// Bytes per descriptor, by heap type (views, samplers, render targets,
-/// depth).
+/// depth, and the console's sampler heap without a size limit), as the
+/// console has them. Render target views are 112 bytes there, not 128: a title
+/// that steps through a range of them by that size, copies them as bytes,
+/// or binds several from one handle (`OMSetRenderTargets` with a single
+/// range) lands on the next view only at 112.
 fn increment(kind: u32) -> Option<u32> {
-    [32, 16, 128, 128].get(kind as usize).copied()
+    [32, 16, RTV_STRIDE as u32, 128, 16].get(kind as usize).copied()
+}
+
+/// The console's render target view size: the step between the views of a
+/// range of them.
+pub(crate) const RTV_STRIDE: u64 = 112;
+
+/// The console's sampler heap type without a size limit (it allows fewer
+/// border colours): a sampler heap to us.
+const UNBOUNDED_SAMPLERS: u32 = 4;
+
+/// Whether heap type `kind` holds samplers.
+const fn sampler_kind(kind: u32) -> bool {
+    kind == SAMPLERS || kind == UNBOUNDED_SAMPLERS
+}
+
+/// Whether heap type `kind` is one shaders read: views or samplers.
+const fn shader_kind(kind: u32) -> bool {
+    kind == VIEWS_KIND || sampler_kind(kind)
 }
 
 /// Device method.
@@ -1971,7 +1993,7 @@ pub(crate) extern "system" fn create_heap(
             Err(hr) => return hr,
         }
     };
-    let visible = desc.flags & SHADER_VISIBLE != 0 && matches!(desc.kind, VIEWS_KIND | SAMPLERS);
+    let visible = desc.flags & SHADER_VISIBLE != 0 && shader_kind(desc.kind);
     crate::layout_probe::gpu_allocated(crate::layout_probe::Origin::DescriptorHeap, start as usize, size, 0, 0, !placed);
     let heap = Box::new(Heap {
         object: Object::new(&FUNCTIONS),
@@ -2113,6 +2135,46 @@ mod tests {
         assert_eq!(increment_size(null, 9), 0);
         let bad = HeapDesc { kind: 9, ..desc };
         assert_eq!(create(bad, none, &mut h), E_INVALIDARG);
+    }
+
+    /// Descriptor sizes are the console's: views 32, samplers 16, render
+    /// targets 112, depth 128, and the unbounded sampler heap (type 4) 16;
+    /// a record of ours fits a render target slot, and a heap of type 4 is
+    /// made and holds samplers.
+    #[test]
+    fn descriptor_sizes_are_the_consoles() {
+        let null = std::ptr::null();
+        let sizes: Vec<u32> = (0..6).map(|k| increment_size(null, k)).collect();
+        assert_eq!(sizes, [32, 16, 112, 128, 16, 0]);
+        assert!(size_of::<RtvRecord>() as u64 <= RTV_STRIDE);
+        assert!(sampler_kind(1) && sampler_kind(4) && !sampler_kind(0) && !sampler_kind(2));
+        assert!(shader_kind(0) && shader_kind(4) && !shader_kind(2) && !shader_kind(3));
+        let desc = HeapDesc { kind: UNBOUNDED_SAMPLERS, count: 4096, flags: 0, nodes: 0 };
+        let mut h = null;
+        assert_eq!(create(desc, Placement { address: 0, size: 0 }, &mut h), S_OK);
+        assert!(heap(h).samplers());
+        let start = slot::<extern "system" fn(This) -> u64>(h, 0x48)(h);
+        assert_eq!(heap(h).index(start + 16 * 4095), Some(4095));
+        assert_eq!(heap(h).index(start + 16 * 4096), None);
+    }
+
+    /// Render target views written a range apart at the console's step are
+    /// each found where a single-range bind looks for them.
+    #[test]
+    fn render_target_views_of_a_range_are_found_at_the_consoles_step() {
+        let null = std::ptr::null();
+        let desc = HeapDesc { kind: 2, count: 4, flags: 0, nodes: 0 };
+        let mut h = null;
+        assert_eq!(create(desc, Placement { address: 0, size: 0 }, &mut h), S_OK);
+        let start = slot::<extern "system" fn(This) -> u64>(h, 0x48)(h);
+        let step = u64::from(increment_size(null, 2));
+        for i in 0..4u64 {
+            create_rtv(null, (0x1000 + i) as This, std::ptr::null(), start + i * step);
+        }
+        for i in 0..4u64 {
+            let record = rtv_record(start + i * RTV_STRIDE).expect("a record at each step");
+            assert_eq!(record.resource as u64, 0x1000 + i);
+        }
     }
 
     /// A descriptor copied into a placed heap as bytes is mirrored before
