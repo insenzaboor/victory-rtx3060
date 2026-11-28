@@ -31,7 +31,11 @@ fn swizzle_of(c: &Case, dimension: Dimension) -> Option<Swizzle> {
     }
 }
 
-fn compare(c: &Case, r: &mut Report) {
+/// Mips whose every element address was compared, by dimension and mode:
+/// (matching the library's, all).
+type Hashed = BTreeMap<String, (usize, usize)>;
+
+fn compare(c: &Case, r: &mut Report, hashed: &mut Hashed) {
     let dimension = match c.dimension {
         2 => Dimension::Tex1d,
         3 => Dimension::Tex2d,
@@ -230,6 +234,9 @@ fn compare(c: &Case, r: &mut Report) {
                     }
                 }
             }
+            let tally = hashed.entry(format!("{dim}/{mode}")).or_default();
+            tally.0 += usize::from(h == hash);
+            tally.1 += 1;
             if h != hash {
                 r.add(k("addresses"), || {
                     format!(
@@ -251,9 +258,6 @@ const KNOWN: &[&str] = &[
     "accepted/",
     // No compression metadata planes (`Texture`).
     "metadata planes/",
-    // No addressing for the pipe and bank XOR modes and MSAA
-    // (`Layout::addressable`).
-    "not addressable/",
     // No layout for 1-bit, packed 4:2:2 and video formats (`format`).
     "refused format/",
     // No variable-size blocks; drivers never pick them.
@@ -269,11 +273,84 @@ fn layouts_match_the_console_library() {
         return;
     };
     let mut r = Report::default();
+    let mut hashed = Hashed::new();
     for c in &cases {
-        compare(c, &mut r);
+        compare(c, &mut r, &mut hashed);
+    }
+    eprintln!("mips with every element's address compared (matching / all):");
+    for (kind, (matching, all)) in &hashed {
+        eprintln!("  {kind}: {matching} / {all}");
+    }
+    // Every mode the console's library copies is addressed, the pipe and
+    // bank XOR modes included (MSAA mips carry no addresses).
+    for mode in ["64KB_S_T", "64KB_D_T", "4KB_S_X", "4KB_D_X", "64KB_Z_X", "64KB_S_X", "64KB_D_X", "64KB_R_X"] {
+        assert!(hashed.get(&format!("2d/{mode}")).is_some_and(|t| t.1 > 0), "no {mode} addresses compared");
     }
     let unexpected = r.finish(KNOWN);
     assert!(unexpected.is_empty(), "mismatches: {unexpected:?}");
+}
+
+/// Element offsets in large XOR-mode textures (the layout corpus hashes
+/// textures up to 1 MiB): `xor_probes_<hardware>.txt` in the corpus
+/// directory, lines `E dim format width height depth_or_array mips layout
+/// plane mip x y z offset`, the library's element offset from the plane's
+/// base. Skipped when absent.
+#[test]
+fn large_xor_textures_match_the_console_library() {
+    let Ok(text) = std::fs::read_to_string(corpus::dir().join("xor_probes_lockhart.txt")) else {
+        eprintln!("no XOR probes in {}; skipped", corpus::dir().display());
+        return;
+    };
+    let mut layouts: BTreeMap<[u32; 7], Option<Texture>> = BTreeMap::new();
+    let (mut checked, mut skipped) = (0usize, 0usize);
+    let mut wrong: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    for line in text.lines().filter(|l| l.starts_with("E ")) {
+        let f: Vec<u64> = line[2..].split_whitespace().map(|s| s.parse().unwrap()).collect();
+        let key: [u32; 7] = std::array::from_fn(|i| f[i] as u32);
+        let [dim, format, width, height, depth_or_array, mips, layout] = key;
+        let t = layouts.entry(key).or_insert_with(|| {
+            Texture::new(&TextureDesc {
+                dimension: match dim {
+                    2 => Dimension::Tex1d,
+                    3 => Dimension::Tex2d,
+                    _ => Dimension::Tex3d,
+                },
+                width,
+                height,
+                depth_or_array,
+                mips,
+                format,
+                samples: 1,
+                swizzle: Swizzle(layout & 0xff),
+            })
+            .ok()
+        });
+        // shortcut (known, not XOR): the library keeps a 3D texture of a
+        // depth-stencil format as one plane of the whole element; ours
+        // splits it as in 2D, so 32-bit depth with stencil differs.
+        if dim == 4 && victory_formats::texture::format(format).is_some_and(|f| f.stencil) {
+            skipped += 1;
+            continue;
+        }
+        let (plane, mip, x, y, z, theirs) = (f[7] as usize, f[8] as u32, f[9] as u32, f[10] as u32, f[11] as u32, f[12]);
+        let ours = t.as_ref().and_then(|t| t.planes.get(plane)).map(|p| p.layout.offset(mip, x, y, z));
+        checked += 1;
+        if ours != Some(Ok(theirs)) {
+            let kind = format!("dim {dim} format {format} {} plane {plane}", mode_name(layout & 0xff));
+            let e = wrong.entry(kind).or_insert((0, String::new()));
+            e.0 += 1;
+            e.1 = format!("{line}: ours {ours:?}");
+        }
+    }
+    eprintln!(
+        "{checked} element offsets in {} large XOR textures compared ({skipped} of 3D depth-stencil formats skipped)",
+        layouts.len()
+    );
+    assert!(checked > 0);
+    for (kind, (count, example)) in &wrong {
+        eprintln!("  {kind}: {count} wrong, e.g. {example}");
+    }
+    assert!(wrong.is_empty());
 }
 
 /// The mode the console picks when a description leaves it open
