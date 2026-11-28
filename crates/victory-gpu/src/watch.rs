@@ -3370,6 +3370,9 @@ pub fn writing(at: usize, len: usize) {
     // A guarded page of a kept landing fails a kernel write: it lands, and
     // its guard goes, first (`crate::landdefer`).
     crate::landdefer::kernel_touches(at, len);
+    // The kernel does not fault into the handler: views the runtime made
+    // only for the GPU are made on the CPU first.
+    lazy_touch(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -3948,6 +3951,16 @@ pub(crate) fn install() {
         {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
+        // A page the runtime mapped for the GPU only (a page-mapping copy,
+        // `VICTORY_PAGE_MAP_GPU_ONLY`): the CPU's view is made now, and the
+        // access goes on. Ahead of everything else: a copy of ours that
+        // reads it is to find the page, not fail.
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && LAZY.get().is_some_and(|(fault, _)| fault(r.ExceptionInformation[1]))
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // A fault of our own copies (`crate::safecopy`): whatever it is, if
         // it is not a block we guard, the copy fails and goes on from there.
         let ours = crate::safecopy::failing_exit(r.ExceptionAddress as usize);
@@ -4047,6 +4060,38 @@ pub(crate) fn install() {
     ONCE.call_once(|| unsafe {
         AddVectoredExceptionHandler(1, Some(on_write));
     });
+}
+
+/// Views of title memory the runtime made for the GPU only, not on the CPU
+/// yet (`VICTORY_PAGE_MAP_GPU_ONLY`, the runtime's page-mapping copies):
+/// what makes the CPU's view of the page at an address that faulted
+/// (whether it did), and of a range the kernel is about to touch.
+static LAZY: std::sync::OnceLock<(fn(usize) -> bool, fn(usize, usize))> = std::sync::OnceLock::new();
+
+/// The runtime tells how its views made for the GPU only are made on the
+/// CPU when something touches them (`VICTORY_PAGE_MAP_GPU_ONLY`).
+pub fn title_memory_lazy(fault: fn(usize) -> bool, touch: fn(usize, usize)) {
+    let _ = LAZY.set((fault, touch));
+}
+
+/// The kernel (or a call of ours that takes no fault) is about to touch
+/// title memory `[at, at + len)`: views there made for the GPU only are
+/// made on the CPU first.
+pub(crate) fn lazy_touch(at: usize, len: usize) {
+    if let Some((_, touch)) = LAZY.get() {
+        touch(at, len);
+    }
+}
+
+/// Whether the runtime may leave the CPU's view of a page-mapping copy's
+/// pages to be made when something touches them
+/// (`VICTORY_PAGE_MAP_GPU_ONLY`): only when every reader of ours of title
+/// memory takes the fault (our own copies, `crate::safecopy`), what shaders
+/// wrote lands through our own view of the pages (`VICTORY_LAND_BESIDE`),
+/// and the card reads none of it in place (`VICTORY_INPLACE`,
+/// `VICTORY_UMA_DRIVER`).
+pub fn lazy_views_allowed() -> bool {
+    crate::safecopy::on() && crate::land::beside() && crate::inplace::level() == 0 && !crate::uma_driver::on()
 }
 
 /// Sets the guard flag again on the page holding `at` (the address the fault

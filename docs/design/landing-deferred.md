@@ -7,6 +7,9 @@ Unit tests and `cargo check` only. Code: `crates/victory-gpu/src/landdefer.rs`
 and `crates/victory-gpu/src/host.rs` (`Host::relay_land`,
 `Host::relay_card_back`, `relay_worker`, `relay_wait`, `late_signal`).
 
+The second switch of the same review, `VICTORY_PAGE_MAP_GPU_ONLY=1`, is
+described at the end.
+
 ## What changes
 
 The relay (`VICTORY_RELAY`, on by default) lands each flight as soon as the
@@ -265,9 +268,94 @@ Read it against the card line's "pieces compared ... fetched" and the landing
 line's merging time. "Held already by one kept" is what the merge saved.
 "Tells bare" against "covered" says how much room the title leaves.
 
+## `VICTORY_PAGE_MAP_GPU_ONLY=1`
+
+**What it does.** The GPU's page-mapping copies (`CopyPageMappingsBatchX` →
+`xmem::map_alias` / `map_aliases`) into memory reserved with no CPU access
+(the `0x801` reservation at `0x500000000` in q15) change only what our GPU
+side sees of the pages:
+
+- the in-place records, through `title_memory_view`;
+- the page tiles, which relink on remap (`pagetile::remapped`);
+- the copies, through `title_memory_remapped`.
+
+They do not touch the CPU's address space. The page is recorded in
+`Physical::views` and marked *lazy*. The CPU's view (`MapViewOfFile3`) is
+made only when something touches the page:
+
+- a fault of the title's, or of our own copies (`safecopy`). The handler in
+  `watch.rs` calls `xmem::lazy_fault` ahead of everything else;
+- the kernel about to write it (`watch::writing` → `xmem::lazy_touch`).
+
+A remap over a lazy page, or an unmap of one, costs no system call. A remap
+over a shown page costs one (the unmap) instead of two.
+
+**What the title could observe, and why it cannot.**
+
+- **The destination's CPU half is no access**
+  (`memtypes::cpu_cannot_reach`). On the console the title's CPU cannot
+  read or write it, whatever is mapped. A title access faults on the
+  console too. Here it makes the view and goes on.
+- **The source pool** is untouched. Its views are the CPU's.
+- **The result** is the same: `S_OK`, and the same failure for a source page
+  that is not mapped physical memory.
+- **`XMemVirtualQuery` of the destination** would show a placeholder where
+  a view used to be. The title's only caller asks of graphics memory it
+  allocated itself, which is not this reservation.
+
+**Who else reads the destination through the CPU's address, and the
+fallback.** All of these fault, or are told first:
+
+- our copies and textures read title memory with `safecopy`, which faults;
+- landings into views write through our own view of the section
+  (`VICTORY_LAND_BESIDE`), not by address;
+- bottom-of-pipe values are stored directly, and fault;
+- read-backs go through `copy_mapped`, which calls `watch::writing` first.
+
+The switch stays off unless all of these hold
+(`victory_gpu::lazy_views_allowed`): safe copy on, landing beside on,
+`VICTORY_INPLACE` 0 and `VICTORY_UMA_DRIVER` off (with those the card reads
+title memory in place, through the CPU's mapping). It is also off for pages
+of a home (`VICTORY_PORT_DRIVER`).
+
+**Other calls over lazy pages.** These forget them with no system call and
+map over the placeholder as before:
+
+- `unmap`, `map` and `change`;
+- `XMemMapPhysicalPages` / `Scatter` into the same place;
+- frees.
+
+**Risks.**
+
+- **The fault path takes xmem's lock with `try_lock`, for 20 ms at most.**
+  Suppose a thread faults while it holds something that the lock's holder
+  waits for, such as the watch's guards during a remap. The fault then goes
+  on as before: our copy fails and reads zeros, a title access crashes.
+  This is counted ("faults found the lock taken").
+- **Reads that ask `VirtualQuery` first** see a placeholder and may skip the
+  page:
+  - `texture::committed`, and copy_mapped with `VICTORY_COPY_ASK=1`;
+  - the probe.
+
+  Texture uploads of tiled-heap pages that come this way would read zeros
+  once, until a fault makes the view.
+- **What it saves.** It saves only the remaps of pages that nothing on the
+  CPU side touches before the next remap. Examples:
+  - pages under page-tile windows (`VICTORY_PAGE_TILES=1`, sent by page);
+  - pages remapped twice between reads;
+  - unmaps of never-shown pages.
+
+  A page that a copy or texture reads after each remap costs a fault more
+  than before. q15's 589,597 remaps (about 85 a frame) were two system calls
+  each under the address-space lock. The new line says how many became 0 or
+  1: `page-mapping copies for the GPU only ... pages, ... over a page never
+  shown; CPU views made later: ... on a fault, ... for the kernel`. It comes
+  in the DStorage line every 5 s.
+- **Not run.**
+
 ## A game run
 
-    VICTORY_AB=20,VICTORY_LAND_DEFERRED
+    VICTORY_AB=20,VICTORY_LAND_DEFERRED,VICTORY_PAGE_MAP_GPU_ONLY
     VICTORY_COHERENCY=1 VICTORY_SUBMIT_STAGES=1
 
 Keep q15's other settings. That is `VICTORY_RELAY` as in q15, with no
@@ -280,7 +368,8 @@ Keep q15's other settings. That is `VICTORY_RELAY` as in q15, with no
 - the relay line's waits for fetches;
 - "waited for flights" (forced landings show as "a refresh over a kept
   landing" and as waits for title memory read);
+- the "page-mapping copies for the GPU only" line;
 - the frame times by phase.
 
 Look at the picture where the title reads results back (exposure,
-reflections).
+reflections) and at streamed textures (tiled heap).
