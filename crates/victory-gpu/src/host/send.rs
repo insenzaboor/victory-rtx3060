@@ -129,10 +129,12 @@ fn kept() -> u64 {
 /// the card's 30 (342 copies), and take 0.4 this way; but filling it takes the
 /// submitting thread 8-9 ms a frame instead of 3 (73-93 MB, run card-3 against
 /// card-1), so it is a loss while the card waits for that thread: off by
-/// default.
+/// default. With `VICTORY_REBAR_DIRECT` in force it is on unless
+/// `VICTORY_SEND_BAR=0`: refreshes write into the card sides themselves, and
+/// what is left to send is small ([`crate::rebar::sends_on_card`]).
 fn on_card() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
+    *ON.get_or_init(crate::rebar::sends_on_card)
 }
 
 fn memory(host: &Host, size: u64) -> Option<Memory> {

@@ -1050,6 +1050,8 @@ fn create() -> anyhow::Result<Host> {
         let adapter = CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
             .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
             .ok();
+        // What the card's BAR is, and what the Resizable BAR switches do with it.
+        crate::rebar::log_start(&device, adapter.as_ref());
         tracing::info!("host D3D12 device ready");
         crate::upload::reserve_early();
         Ok(Host {
@@ -2963,6 +2965,19 @@ static LINE_LANDED: std::sync::Condvar = std::sync::Condvar::new();
 /// later one.
 static QUEUE_ORDER: Mutex<u64> = Mutex::new(0);
 
+/// The number of the last send to copies in the card's memory taken so far
+/// ([`QUEUE_ORDER`]): a send taken from now on has a higher one.
+pub(crate) fn queue_order() -> u64 {
+    *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// The value the card has reached on the host's fence (0 before there is a
+/// host; `u64::MAX` once the device is gone, when nothing is in the air).
+pub(crate) fn fence_completed() -> u64 {
+    // SAFETY: a plain query of the host's fence.
+    host_made().map_or(0, |h| unsafe { h.fence.GetCompletedValue() })
+}
+
 /// Since the last frame-rate line, of the thread that lands flights
 /// ([`relay`]): landings, flights landed, microseconds it waited for the
 /// card with nothing to land, microseconds it waited for fetches of card
@@ -4172,6 +4187,7 @@ fn late_line(frames: f64) {
         }
     }
     crate::land::log(frames);
+    crate::rebar::log_frame(frames);
     if place::on() {
         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
         tracing::info!(
@@ -4776,7 +4792,10 @@ impl Host {
     /// `relay`).
     /// `picked`: ranges that may be written too, and ranges to look at
     /// (`crate::picked`).
-    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool) -> Option<CardPlan> {
+    ///
+    /// `next_signal`: the value the host's fence is signalled with behind
+    /// this submission, which says when the sends taken here have run.
+    fn card_before(&self, declared: &[Declared], picked: &crate::picked::Ranges, flown: bool, next_signal: u64) -> Option<CardPlan> {
         use std::sync::Arc;
         if !crate::shadow::cards() {
             return None;
@@ -4799,8 +4818,17 @@ impl Host {
         };
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let mut dirty = crate::shadow::card_dirty(sent_as);
+        // With card sides the CPU writes (`crate::rebar`, VICTORY_REBAR_DIRECT):
+        // what refreshes wrote straight into sides the card keeps hashes of,
+        // to be hashed again here (nothing is copied for it); and the sends
+        // taken now are in the air until `next_signal`, so that no refresh
+        // writes over what they are still to put there.
+        let mut rehash = crate::shadow::card_rehash();
+        for (shadow, ranges) in &dirty {
+            shadow.card_in_air(next_signal, ranges);
+        }
         gathering.end();
-        if declared.is_empty() && dirty.is_empty() && looked.is_empty() {
+        if declared.is_empty() && dirty.is_empty() && looked.is_empty() && rehash.is_empty() {
             return None;
         }
         let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
@@ -4820,13 +4848,15 @@ impl Host {
                 }
             }
         }
+        // (A copy hashed whole now needs nothing more.)
+        rehash.retain(|(s, _)| !whole.iter().any(|w| Arc::ptr_eq(w, s)));
         let mut used: Vec<(bool, Prelude)> = Vec::new();
         let mut looks = None;
         // The bytes as they are now, whatever later submissions put there.
         let taking = crate::timeline::span("copies in the card's memory: taken");
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
-        if !dirty.is_empty() {
+        if !dirty.is_empty() || !rehash.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
             };
@@ -4882,7 +4912,9 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
-                    for (shadow, ranges) in &dirty {
+                    // (A side written straight by the CPU and sent nothing is
+                    // in the common state, and read so as buffers are.)
+                    for (shadow, ranges) in dirty.iter().chain(&rehash) {
                         let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
                             continue;
                         };
@@ -4932,7 +4964,7 @@ impl Host {
         let mut plan = CardPlan {
             ranges: Vec::new(),
             check: None,
-            _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
+            _synced: dirty.into_iter().chain(rehash).map(|(shadow, _)| shadow).collect(),
             lists: used,
             sent_as,
             looks,
@@ -6280,7 +6312,9 @@ impl Host {
             shadow.writing(*at, *len);
         }
         let declared = declared_writes(runs);
-        let card = self.card_before(&declared, &picked, flown);
+        // (Every path below signals `*submitted + 1` first, after the lists
+        // `card_before` sends.)
+        let card = self.card_before(&declared, &picked, flown, *submitted + 1);
         if let Some(probe) = probe {
             let finished = FINISHED.load(Ordering::Acquire);
             two_queues::place(probe, this_submission, card.is_some(), own.is_some(), runs.len(), finished);
