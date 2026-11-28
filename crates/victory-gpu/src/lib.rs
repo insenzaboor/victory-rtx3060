@@ -65,6 +65,8 @@ pub mod layout_probe;
 #[cfg(windows)]
 mod port;
 #[cfg(windows)]
+mod pagetile;
+#[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
 pub mod port_descriptors;

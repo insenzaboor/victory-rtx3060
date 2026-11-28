@@ -589,6 +589,8 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
+    // What windows on page tiles did (`VICTORY_PAGE_TILES`).
+    crate::pagetile::tick();
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -5083,6 +5085,9 @@ impl Host {
             }
             None => 0,
         };
+        // Windows on page tiles (`VICTORY_PAGE_TILES`) follow the pages the
+        // title mapped anew, ahead of this submission's sends and lists.
+        crate::pagetile::before_sends(&self.queue);
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let mut dirty = crate::shadow::card_dirty(sent_as);
         gathering.end();
