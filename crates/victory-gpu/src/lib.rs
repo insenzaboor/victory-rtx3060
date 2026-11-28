@@ -29,6 +29,7 @@ mod texstore;
 mod capture;
 #[cfg(windows)]
 mod compose;
+mod coherency;
 pub mod console;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod copystat;

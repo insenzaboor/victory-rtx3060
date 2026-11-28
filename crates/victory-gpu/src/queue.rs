@@ -732,14 +732,27 @@ extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token:
     execute(this, count, lists);
 }
 /// Signal with sync settings for the top and bottom of the pipe; our
-/// submissions are complete when they return, so it signals at once.
+/// submissions are complete when they return, so it signals at once. The
+/// bottom settings say whether the GPU's cache is written back before the
+/// fence moves (`crate::coherency`, counted).
 extern "system" fn signal2_x(
     this: This,
     fence: This,
     value: u64,
-    _bottom: *const u8,
+    bottom: *const u8,
     _top: *const u8,
 ) -> HRESULT {
+    if !fence.is_null() {
+        crate::coherency::signal2(bottom);
+    }
+    signal(this, fence, value)
+}
+/// The title's plain `Signal`: the driver's own flush before the fence
+/// (`crate::coherency`, counted).
+extern "system" fn signal_plain(this: This, fence: This, value: u64) -> HRESULT {
+    if !fence.is_null() {
+        crate::coherency::signal_plain();
+    }
     signal(this, fence, value)
 }
 /// Markers and events only matter to profilers.
@@ -1275,7 +1288,7 @@ const METHODS: [(usize, *const ()); 15] = [
     (11, marker as *const ()),               // 0x58 set marker
     (12, marker as *const ()),               // 0x60 begin event
     (13, marker as *const ()),               // 0x68 end event
-    (14, signal as *const ()),               // 0x70
+    (14, signal_plain as *const ()),         // 0x70
     (15, wait as *const ()),                 // 0x78
     (16, timestamp_frequency as *const ()),  // 0x80
     (26, desc as *const ()),                 // 0xd0
