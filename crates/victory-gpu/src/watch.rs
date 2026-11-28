@@ -3367,6 +3367,9 @@ fn unguard_run(from: usize, to: usize, one: &dyn Fn(usize)) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    // A guarded page of a kept landing fails a kernel write: it lands, and
+    // its guard goes, first (`crate::landdefer`).
+    crate::landdefer::kernel_touches(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -3937,6 +3940,14 @@ pub(crate) fn install() {
         let r = unsafe { &*(*info).ExceptionRecord };
         const READ: usize = 0;
         const WRITE: usize = 1;
+        // A guard of a kept landing (`crate::landdefer`): the fault took the
+        // guard flag off; what is kept lands, and the access goes on.
+        if r.ExceptionCode == STATUS_GUARD_PAGE_VIOLATION
+            && r.NumberParameters >= 2
+            && crate::landdefer::hit(r.ExceptionInformation[1])
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // A fault of our own copies (`crate::safecopy`): whatever it is, if
         // it is not a block we guard, the copy fails and goes on from there.
         let ours = crate::safecopy::failing_exit(r.ExceptionAddress as usize);

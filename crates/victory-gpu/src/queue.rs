@@ -744,6 +744,10 @@ extern "system" fn signal2_x(
 ) -> HRESULT {
     if !fence.is_null() {
         crate::coherency::signal2(bottom);
+        // Whether it writes the L2 back, for the landings kept until one
+        // that does (`crate::landdefer`).
+        #[cfg(windows)]
+        crate::landdefer::signal2(fence as usize, value, bottom);
     }
     signal(this, fence, value)
 }

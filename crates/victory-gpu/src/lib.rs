@@ -77,6 +77,8 @@ mod port_journal;
 #[cfg(windows)]
 mod land;
 #[cfg(windows)]
+mod landdefer;
+#[cfg(windows)]
 mod landnot;
 pub mod list;
 pub mod object;
