@@ -159,8 +159,6 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
     use texture::{Dimension, Swizzle, TextureDesc};
     const TEXTURE_1D: u32 = 2;
     const TEXTURE_2D: u32 = 3;
-    const RENDER_TARGET: u32 = 1;
-    const DEPTH: u32 = 2;
     let dimension = match desc.dimension {
         TEXTURE_1D => Dimension::Tex1d,
         TEXTURE_2D => Dimension::Tex2d,
@@ -168,10 +166,15 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         _ => return None,
     };
     let swizzle = match desc.layout {
-        0 if dimension == Dimension::Tex1d => Swizzle::LINEAR,
-        0 if desc.flags & DEPTH != 0 => Swizzle::SW_64KB_Z_X,
-        0 if desc.flags & RENDER_TARGET != 0 => Swizzle::SW_64KB_R_X,
-        0 => Swizzle::SW_4KB_S,
+        0 => texture::suggested_swizzle(
+            dimension,
+            desc.format,
+            u32::try_from(desc.width).ok()?,
+            desc.height,
+            desc.sample_count.max(1),
+            desc.flags,
+            false,
+        ),
         1 => Swizzle::LINEAR,
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
