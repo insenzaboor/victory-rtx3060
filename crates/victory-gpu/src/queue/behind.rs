@@ -106,6 +106,21 @@ pub(super) trait Work: Send {
     /// Told just before [`Work::go`] of a submission: the highest mark of
     /// what it is made of and of the waits its queue went past.
     fn marked(&mut self, _mark: u64) {}
+    /// It is taken out of the line, to be done or to be taken along with the
+    /// one being done: whatever reads it beside our thread
+    /// (`crate::host::ahead`) is done with it first, and none begins.
+    fn leaving(&self) {}
+    /// Taken out to be taken along, it was put back where it stood, as it
+    /// was.
+    fn stayed(&self) {}
+    /// How many submissions behind one that is about to be done are offered
+    /// to be prepared ahead ([`Work::offer`]); 0: none.
+    fn ahead() -> usize {
+        0
+    }
+    /// It is a submission that will be free to go once what stands before it
+    /// in its queue has gone: its preparing may begin beside our thread.
+    fn offer(&self) {}
 }
 
 struct Entry<W> {
@@ -310,6 +325,50 @@ impl<W: Work> Lane<W> {
         }
     }
 
+    /// Before a submission is done: the submissions behind it that will be
+    /// free to go once what stands before them in their queue has gone, up
+    /// to `most` of them, oldest first, are offered ([`Work::offer`]). A queue
+    /// is looked at up to its first wait that is not met: what is behind it
+    /// may still be written. Work whose parts are known by now is unfolded on
+    /// the way, at its place, as the taking along does for the next of its
+    /// queue (it would be unfolded at that place later all the same).
+    fn offer_ahead(&self, most: usize) {
+        let mut state = self.lock();
+        let mut held: Vec<usize> = Vec::new();
+        let (mut offered, mut unfolded, mut at) = (0, false, 0);
+        while at < state.items.len() && offered < most {
+            let queue = state.items[at].queue;
+            if held.contains(&queue) {
+                at += 1;
+                continue;
+            }
+            let what = &state.items[at].what;
+            if what.ask().is_some_and(|ask| !W::met(&ask)) {
+                held.push(queue);
+                at += 1;
+                continue;
+            }
+            if what.folded() {
+                let Some(entry) = state.items.remove(at) else {
+                    break;
+                };
+                Self::unfold(&mut state, at, entry);
+                unfolded = true;
+                // (Its first part is at its place now.)
+                continue;
+            }
+            if what.runs() {
+                what.offer();
+                offered += 1;
+            }
+            at += 1;
+        }
+        drop(state);
+        if unfolded {
+            self.moved.notify_all();
+        }
+    }
+
     /// Does one entry: the oldest that is the first of its queue and free to
     /// run. Whether there was one. Only one thread calls this.
     fn step(&self, limit: u64) -> bool {
@@ -362,6 +421,7 @@ impl<W: Work> Lane<W> {
             state.running = Some(entry.queue);
             entry
         };
+        entry.what.leaving();
         let (shows, mut runs) = (entry.what.shows(), usize::from(entry.what.runs()));
         // The highest mark of what it is made of (`crate::heap_marks`).
         let mut mark = entry.mark;
@@ -407,6 +467,7 @@ impl<W: Work> Lane<W> {
             }
             let Entry { number, queue, what, mark: theirs } = next;
             let waits = what.ask().is_some() && what.raises();
+            what.leaving();
             match entry.what.take_along(what) {
                 Ok(run) => {
                     runs += usize::from(run);
@@ -417,6 +478,7 @@ impl<W: Work> Lane<W> {
                     }
                 }
                 Err(what) => {
+                    what.stayed();
                     self.lock().items.insert(at, Entry { number, queue, what, mark: theirs });
                     break;
                 }
@@ -425,6 +487,11 @@ impl<W: Work> Lane<W> {
         if runs > 0 {
             let floor = self.lock().floor(entry.queue);
             entry.what.marked(mark.max(floor));
+            // While this one is done, those behind it begin beside.
+            let most = W::ahead();
+            if most > 0 {
+                self.offer_ahead(most);
+            }
         }
         entry.what.go(forced);
         {
@@ -448,8 +515,8 @@ enum Job {
     /// value.
     Value(usize, crate::list::ValueWait),
     /// A submission, or a part of one: the lists' host sides and the order
-    /// they run in.
-    Run(usize, Vec<crate::list::Detached>, Vec<usize>),
+    /// they run in, and what is prepared of it ahead (`crate::host::ahead`).
+    Run(usize, Vec<crate::list::Detached>, Vec<usize>, std::sync::Arc<crate::host::ahead::Ticket>),
     /// A submission whose lists are being translated ([`crate::list::thin`]):
     /// the parts of it are known when they are.
     Lists(usize, Recordings),
@@ -538,6 +605,28 @@ impl Work for Job {
         crate::heap_marks::set_mark(mark);
     }
 
+    fn leaving(&self) {
+        if let Job::Run(.., ticket) = self {
+            ticket.leave();
+        }
+    }
+
+    fn stayed(&self) {
+        if let Job::Run(.., ticket) = self {
+            ticket.stay();
+        }
+    }
+
+    fn ahead() -> usize {
+        if crate::host::ahead::on() { crate::host::ahead::depth() } else { 0 }
+    }
+
+    fn offer(&self) {
+        if let Job::Run(_, lists, order, ticket) = self {
+            crate::host::ahead::offer(ticket, order.iter().map(|&i| std::ptr::from_ref(lists[i].host()) as usize));
+        }
+    }
+
     fn met(ask: &Ask) -> bool {
         match ask {
             &Ask::Wait(fence, value) => crate::fence::completed(fence as This) >= value,
@@ -561,7 +650,7 @@ impl Work for Job {
         }
         // Nothing but waits and signals that a submission may follow.
         let (queue, count, lists, signals) = match self {
-            Job::Run(queue, lists, order) => (*queue, 1, (&*lists, &*order), &[][..]),
+            Job::Run(queue, lists, order, _) => (*queue, 1, (&*lists, &*order), &[][..]),
             Job::Joined(queue, lists, order, parts, signals) => (*queue, 1 + parts.len(), (&*lists, &*order), &signals[..]),
             _ => return Err(next),
         };
@@ -585,7 +674,7 @@ impl Work for Job {
                 }
             }
             Job::Signal(..) => {}
-            Job::Run(_, more, order) => {
+            Job::Run(_, more, order, _) => {
                 let runs: Vec<&crate::host::HostList> = order.iter().map(|&i| more[i].host()).collect();
                 if count >= most || lists.1.len() + runs.len() > most_lists || !crate::host::joinable(hosts(), &runs) {
                     return Err(next);
@@ -595,7 +684,7 @@ impl Work for Job {
         }
         let taken = std::mem::replace(self, Job::Wait(0, 0));
         let (queue, mut lists, mut order, mut parts, mut signals) = match taken {
-            Job::Run(queue, lists, order) => (queue, lists, order, Vec::new(), Vec::new()),
+            Job::Run(queue, lists, order, _) => (queue, lists, order, Vec::new(), Vec::new()),
             Job::Joined(queue, lists, order, parts, signals) => (queue, lists, order, parts, signals),
             other => {
                 *self = other;
@@ -604,7 +693,7 @@ impl Work for Job {
         };
         let run = matches!(next, Job::Run(..));
         match next {
-            Job::Run(_, more, then) => {
+            Job::Run(_, more, then, _) => {
                 parts.push(order.len());
                 order.extend(then.into_iter().map(|i| i + lists.len()));
                 lists.extend(more);
@@ -641,7 +730,7 @@ impl Work for Job {
                     crate::host::two_queues::value_passed(queue, &wait);
                 }
             }
-            Job::Run(queue, lists, order) => {
+            Job::Run(queue, lists, order, _) => {
                 #[cfg(feature = "diagnostics")]
                 crate::capture::op(queue, || format!("RUN submission of {} lists (its thread's)", order.len()));
                 let after = crate::host::two_queues::take_after(queue);
@@ -895,12 +984,12 @@ fn jobs_of(this: This, lists: &[This]) -> Vec<Job> {
     let mut jobs: Vec<Job> = Vec::new();
     if first > 0 {
         let (taken, order) = crate::list::detach(&lists[..first]);
-        jobs.push(Job::Run(queue, taken, order));
+        jobs.push(Job::Run(queue, taken, order, crate::host::ahead::Ticket::new()));
     }
     if first < lists.len() {
         for (waits, taken, order) in crate::list::detach_parts(&lists[first..]) {
             jobs.extend(waits.into_iter().map(|wait| Job::Value(queue, wait)));
-            jobs.push(Job::Run(queue, taken, order));
+            jobs.push(Job::Run(queue, taken, order, crate::host::ahead::Ticket::new()));
         }
     }
     jobs
@@ -964,6 +1053,7 @@ pub(super) fn line(frames: f64) {
         s[FORCED] / frames,
         s[JOINED] / frames
     );
+    crate::host::ahead::line(frames);
 }
 
 #[cfg(test)]
@@ -984,15 +1074,55 @@ mod tests {
         Present(&'static str, Log),
         /// Takes others of its kind, waits that are met, and signals along.
         Group(Vec<&'static str>, Log, Vec<(usize, u64)>),
+        /// Stands for groups of these names, known once the fence has the
+        /// value (a submission whose lists are being translated).
+        Fold(usize, u64, Vec<&'static str>, Log),
+    }
+
+    impl T {
+        fn name(&self) -> String {
+            match self {
+                T::Run(name, _) | T::Slow(name, ..) | T::Present(name, _) => name.to_string(),
+                T::Group(names, ..) => names.join("+"),
+                T::Fold(.., names, _) => format!("fold {}", names.join("+")),
+                T::Wait(..) => "wait".into(),
+                T::Signal(..) => "signal".into(),
+            }
+        }
     }
 
     impl Work for T {
         type Ask = (usize, u64);
         fn ask(&self) -> Option<(usize, u64)> {
             match self {
-                &T::Wait(fence, value) => Some((fence, value)),
+                &T::Wait(fence, value) | &T::Fold(fence, value, ..) => Some((fence, value)),
                 _ => None,
             }
+        }
+        fn folded(&self) -> bool {
+            matches!(self, T::Fold(..))
+        }
+        fn unfold(self) -> Vec<T> {
+            match self {
+                T::Fold(_, _, names, log) => names.into_iter().map(|name| T::Group(vec![name], log.clone(), Vec::new())).collect(),
+                other => vec![other],
+            }
+        }
+        fn leaving(&self) {
+            if self.runs() {
+                EVENTS.with(|e| e.borrow_mut().push(format!("leave {}", self.name())));
+            }
+        }
+        fn stayed(&self) {
+            if self.runs() {
+                EVENTS.with(|e| e.borrow_mut().push(format!("stay {}", self.name())));
+            }
+        }
+        fn ahead() -> usize {
+            AHEAD.get()
+        }
+        fn offer(&self) {
+            EVENTS.with(|e| e.borrow_mut().push(format!("offer {}", self.name())));
         }
         fn met(ask: &(usize, u64)) -> bool {
             crate::fence::completed(ask.0 as This) >= ask.1
@@ -1001,7 +1131,7 @@ mod tests {
             matches!(self, T::Present(..))
         }
         fn runs(&self) -> bool {
-            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..))
+            matches!(self, T::Run(..) | T::Slow(..) | T::Group(..) | T::Fold(..))
         }
         fn take_along(&mut self, next: T) -> Result<bool, T> {
             let T::Group(names, _, signals) = self else {
@@ -1021,7 +1151,11 @@ mod tests {
             }
         }
         fn go(self, forced: bool) {
+            if self.runs() {
+                EVENTS.with(|e| e.borrow_mut().push(format!("go {}", self.name())));
+            }
             match self {
+                T::Fold(..) => unreachable!("unfolded, never done"),
                 T::Wait(..) => {
                     if forced {
                         FORCED_HERE.with(|f| f.set(f.get() + 1));
@@ -1070,6 +1204,61 @@ mod tests {
         static LATER: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
         /// The marks submissions were done with, by name.
         static MARKS: std::cell::RefCell<Vec<(String, u64)>> = const { std::cell::RefCell::new(Vec::new()) };
+        /// What [`Work::ahead`] gives in a test, and the lane's calls of the
+        /// hooks of work ahead (and of `go`), in order.
+        static AHEAD: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static EVENTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+
+    /// Work ahead (`crate::host::ahead`): a submission is let go of by what
+    /// reads it beside before it is done or taken along, and given back if
+    /// it was not taken after all; while one is done, those behind it are
+    /// offered, oldest first, each queue up to its first wait not met and no
+    /// more than asked for; what stands for others is unfolded at its place
+    /// once its parts are known.
+    #[test]
+    fn submissions_behind_the_one_done_are_offered_and_let_go_of_in_order() {
+        let lane = Lane::new();
+        let log: Log = Default::default();
+        let (f, g) = (fence(), fence());
+        let part = |name| T::Group(vec![name], log.clone(), Vec::new());
+        AHEAD.set(4);
+        EVENTS.take();
+        lane.push(1, [part("a"), part("b"), part("c"), part("d")]);
+        lane.push(2, [T::Wait(f, 1), part("held")]);
+        lane.push(3, [part("e")]);
+        lane.push(4, [T::Fold(g, 1, vec!["x", "y"], log.clone())]);
+        let limit = lane.lock().next;
+        assert!(lane.step(limit));
+        assert_eq!(
+            EVENTS.take(),
+            [
+                "leave a", "leave b", "leave c", "leave d", "stay d", // a takes two along, d is put back
+                "offer d", "offer e", // queue 2 stands at its wait, queue 4's parts are not known
+                "go a+b+c",
+            ]
+        );
+        // Queue 4's parts become known; it is unfolded and offered at its
+        // place. Two at most.
+        crate::fence::set(g as This, 1);
+        AHEAD.set(2);
+        assert!(lane.step(limit));
+        assert_eq!(EVENTS.take(), ["leave d", "offer e", "offer x", "go d"]);
+        // Queue 2's wait is met: what is behind it is offered too.
+        crate::fence::set(f as This, 1);
+        AHEAD.set(8);
+        lane.look(limit);
+        let events = EVENTS.take();
+        assert_eq!(&events[..5], ["leave held", "offer e", "offer x", "offer y", "go held"], "{events:?}");
+        assert_eq!(&events[events.len() - 3..], ["leave x", "leave y", "go x+y"], "{events:?}");
+        assert_eq!(*log.lock().unwrap(), ["a+b+c", "d", "held", "e", "x+y"]);
+        // Without work ahead nothing is offered.
+        AHEAD.set(0);
+        lane.push(1, [part("p"), T::Run("q", log.clone())]);
+        look(&lane);
+        assert!(!EVENTS.take().iter().any(|e| e.starts_with("offer")));
+        let state = lane.lock();
+        assert_eq!((state.presents, state.runs, state.items.len()), (0, 0, 0));
     }
 
     /// (Ported from Belobug/VIctory-Belobug-AMD 673be0e.) A submission is

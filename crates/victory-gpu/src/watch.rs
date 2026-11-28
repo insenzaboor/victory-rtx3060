@@ -235,8 +235,23 @@ impl Asking {
 
     /// Everything: an asking for a whole submission.
     fn hold_all() -> Asking {
-        Asking::hold(0, usize::MAX)
+        WANT_ALL.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let all = Asking::hold(0, usize::MAX);
+        WANT_ALL.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        all
     }
+}
+
+/// Threads waiting to hold every range ([`Asking::hold_all`]): a range is
+/// free for it only when nobody holds any, so threads that ask one range
+/// after another may keep it waiting. Those beside the submitting thread
+/// that refresh ahead (`crate::host::ahead`) do not begin another piece
+/// while one waits ([`all_wanted`]).
+static WANT_ALL: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether a thread waits to hold every range ([`WANT_ALL`]).
+pub(crate) fn all_wanted() -> bool {
+    WANT_ALL.load(std::sync::atomic::Ordering::Acquire) > 0
 }
 
 impl Drop for Asking {
@@ -343,22 +358,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         return;
     }
     let _all = Asking::hold_all();
-    let (mut asked, mut written) = (Vec::new(), Vec::new());
-    let mut i = 0;
-    while i < pieces.len() {
-        let first = pieces[i].0;
-        let mut last = pieces[i].1;
-        let mut k = i + 1;
-        while k < pieces.len()
-            && pieces[k].0 <= last + AHEAD_GAP
-            && last.max(pieces[k].1) - first <= AHEAD_MAX
-        {
-            last = last.max(pieces[k].1);
-            k += 1;
-        }
-        ask_run(&pieces[i..k], &mut asked, &mut written);
-        i = k;
-    }
+    let (asked, written) = ask_runs(pieces);
     note_hot(&written);
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
@@ -563,16 +563,38 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
     let mut written = Vec::new();
-    for &(start, end) in ranges {
-        if start >= end || published(start, end) {
-            continue;
+    if wide_asks() {
+        // The same ranges as below, each asked on a thread of its own: one
+        // that a range asked before it holds is left out as below (here: one
+        // asked before it, answered or not).
+        let mut alone: Vec<(usize, usize)> = Vec::new();
+        for &(start, end) in ranges {
+            if start >= end || published(start, end) {
+                continue;
+            }
+            let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+            if !ahead.iter().chain(alone.iter()).any(|&(a, b)| a <= first && last <= b) {
+                alone.push((first, last));
+            }
         }
-        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
-            && let Some(pages) = kernel_written(first, last)
-        {
-            written.extend(pages);
-            ahead.push((first, last));
+        for (range, pages) in alone.iter().zip(asked_apart(&alone)) {
+            if let Some(pages) = pages {
+                written.extend(pages);
+                ahead.push(*range);
+            }
+        }
+    } else {
+        for &(start, end) in ranges {
+            if start >= end || published(start, end) {
+                continue;
+            }
+            let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+            if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
+                && let Some(pages) = kernel_written(first, last)
+            {
+                written.extend(pages);
+                ahead.push((first, last));
+            }
         }
     }
     note_hot(&written);
@@ -630,6 +652,123 @@ fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {
         return Vec::new();
     }
     crate::inplace::shown_elsewhere(at / BLOCK * BLOCK, at.saturating_add(len))
+}
+
+/// Whether a submission's kernel askings, one per run of ranges close
+/// together, are made on several threads at once (`VICTORY_WATCH_WIDE=1`;
+/// off by default, `VICTORY_AB` can flip it). The submitting thread made them
+/// one after the other: 222 askings over 1,341 MB a frame, 6.2 ms of it
+/// (`docs/design/gpu-feed.md`), each of a reservation of its own or apart.
+///
+/// What is asked, the pages found and the number they are noted under are as
+/// before: the caller holds every range ([`Asking::hold_all`]) for the whole
+/// of it and notes the answers together. Only the order of the kernel calls,
+/// which ask about pages apart from one another, is not kept. Whether the
+/// kernel lets them run at once (they reset the pages' dirty bits, under the
+/// process's address-space lock) is what the A/B is to show.
+fn wide_asks() -> bool {
+    crate::asked_for!("VICTORY_WATCH_WIDE")
+}
+
+/// Below this many kernel calls they are made on the calling thread.
+const WIDE_ASKS_FEWEST: usize = 4;
+
+/// Of `pieces` (page ranges, in order): the runs close together, each asked
+/// about in one call ([`ask_run`]), on several threads with
+/// [`wide_asks`]. What was asked and the pages found written, in the runs'
+/// order. The caller holds every range.
+fn ask_runs(pieces: Vec<(usize, usize)>) -> (Vec<(usize, usize)>, Vec<(usize, u16)>) {
+    let runs = runs_close_together(&pieces);
+    let (mut asked, mut written) = (Vec::new(), Vec::new());
+    if !wide_asks() || runs.len() < WIDE_ASKS_FEWEST {
+        for &(i, k) in &runs {
+            ask_run(&pieces[i..k], &mut asked, &mut written);
+        }
+        return (asked, written);
+    }
+    let pieces = std::sync::Arc::new(pieces);
+    let found: std::sync::Arc<Vec<Mutex<AskedRun>>> = std::sync::Arc::new(runs.iter().map(|_| Mutex::default()).collect());
+    let (all, out) = (std::sync::Arc::new(runs), found.clone());
+    crate::shadow::wide_each(all.len(), move |n| {
+        let (i, k) = all[n];
+        let mut got = out[n].lock().unwrap_or_else(|e| e.into_inner());
+        let (asked, written) = &mut *got;
+        ask_run(&pieces[i..k], asked, written);
+    });
+    for run in found.iter() {
+        let mut run = run.lock().unwrap_or_else(|e| e.into_inner());
+        asked.append(&mut run.0);
+        written.append(&mut run.1);
+    }
+    (asked, written)
+}
+
+#[cfg(test)]
+mod wide_ask_tests {
+    use super::*;
+
+    #[test]
+    fn runs_are_cut_where_ranges_lie_apart_or_grow_too_long() {
+        let g = AHEAD_GAP;
+        let pieces = [(0, 2), (2 + g, 3 + g), (10 * g, 10 * g + 1), (10 * g + 1, 10 * g + AHEAD_MAX + 1)];
+        assert_eq!(runs_close_together(&pieces), [(0, 2), (2, 3), (3, 4)]);
+        assert!(runs_close_together(&[]).is_empty());
+    }
+
+    /// Asked apart, the answers come back in the ranges' order, whatever
+    /// thread asked; memory that is not write-watched answers nothing.
+    #[test]
+    fn ranges_asked_apart_answer_in_their_order() {
+        let memory = vec![0u8; 16 * PAGE];
+        let first = memory.as_ptr() as usize / PAGE + 1;
+        let ranges: Vec<(usize, usize)> = (0..6).map(|i| (first + 2 * i, first + 2 * i + 1)).collect();
+        let answers = asked_apart(&ranges);
+        assert_eq!(answers.len(), ranges.len());
+        assert!(answers.iter().all(Option::is_none), "not write-watched");
+        assert_eq!(asked_apart(&ranges[..2]).len(), 2);
+    }
+}
+
+/// What [`ask_run`] found of one run: the ranges asked, the pages written.
+type AskedRun = (Vec<(usize, usize)>, Vec<(usize, u16)>);
+
+/// `[i, k)` of `pieces` (sorted page ranges) for each run asked about in one
+/// kernel call: ranges no more than [`AHEAD_GAP`] apart, [`AHEAD_MAX`] at most.
+fn runs_close_together(pieces: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut runs = Vec::new();
+    let mut i = 0;
+    while i < pieces.len() {
+        let first = pieces[i].0;
+        let mut last = pieces[i].1;
+        let mut k = i + 1;
+        while k < pieces.len()
+            && pieces[k].0 <= last + AHEAD_GAP
+            && last.max(pieces[k].1) - first <= AHEAD_MAX
+        {
+            last = last.max(pieces[k].1);
+            k += 1;
+        }
+        runs.push((i, k));
+        i = k;
+    }
+    runs
+}
+
+/// [`kernel_written`] of each page range of `ranges`, on several threads
+/// when they are [`WIDE_ASKS_FEWEST`] or more; the answers in their order.
+/// The caller holds every range.
+fn asked_apart(ranges: &[(usize, usize)]) -> Vec<Option<Vec<(usize, u16)>>> {
+    if ranges.len() < WIDE_ASKS_FEWEST {
+        return ranges.iter().map(|&(first, last)| kernel_written(first, last)).collect();
+    }
+    type Answer = Mutex<Option<Vec<(usize, u16)>>>;
+    let found: std::sync::Arc<Vec<Answer>> = std::sync::Arc::new(ranges.iter().map(|_| Mutex::new(None)).collect());
+    let (all, out) = (std::sync::Arc::new(ranges.to_vec()), found.clone());
+    crate::shadow::wide_each(all.len(), move |n| {
+        let (first, last) = all[n];
+        *out[n].lock().unwrap_or_else(|e| e.into_inner()) = kernel_written(first, last);
+    });
+    found.iter().map(|a| a.lock().unwrap_or_else(|e| e.into_inner()).take()).collect()
 }
 
 /// One kernel asking for `pieces` (page ranges in order); by halves if it
