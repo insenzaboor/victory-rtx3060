@@ -4197,6 +4197,7 @@ fn late_line(frames: f64) {
     }
 }
 
+pub(crate) mod ahead;
 pub(crate) mod aside;
 pub(crate) mod awake;
 mod card_steps;
@@ -5987,7 +5988,9 @@ impl Host {
             for _ in 0..3 {
                 #[cfg(feature = "diagnostics")]
                 blame_stale(&stale);
-                relay_wait(WHY_STALE, |_| stale.iter().all(|(shadow, from, to)| !shadow.writes_pending_in(*from, *to)));
+                ahead::lane_waits(|| {
+                    relay_wait(WHY_STALE, |_| stale.iter().all(|(shadow, from, to)| !shadow.writes_pending_in(*from, *to)))
+                });
                 crate::watch::ask_once(ranges);
                 stale = stale_under_flights(runs);
                 if stale.is_empty() {
@@ -5997,8 +6000,25 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         blame_stale(&stale);
-        self.settle(submitted, WHY_STALE);
+        self.settle_waiting(submitted, WHY_STALE);
         crate::watch::ask_once(ranges);
+    }
+
+    /// [`Host::settle`] at the look at title bytes under flights' writes,
+    /// before the submission's refreshes: with the relay it only waits for
+    /// the relay's thread, and refreshes ahead of the line may run
+    /// meanwhile ([`ahead::lane_waits`]). Nothing this submission does to
+    /// host copies has been done yet but the title's bytes put in under
+    /// flights' writes, which no refresh touches (it goes around ranges
+    /// shaders may be writing), and everything is looked at again after.
+    /// Without the relay the flights are landed on this thread, which
+    /// writes host copies: the section is kept.
+    fn settle_waiting(&self, submitted: &mut u64, why: usize) {
+        if relay() {
+            ahead::lane_waits(|| self.settle(submitted, why));
+        } else {
+            self.settle(submitted, why);
+        }
     }
 
     /// [`Host::execute`], or with `late` the first half of
@@ -6159,6 +6179,10 @@ impl Host {
         // wait for the card and the copy-back have their own places on the
         // frame line (run 92 showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
+        // From the look at title bytes under flights' writes (which may put
+        // them into copies) to the copies in the card's memory: no refresh
+        // ahead of the line runs meanwhile (`ahead::section`).
+        let mut section = None;
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
@@ -6171,6 +6195,7 @@ impl Host {
             crate::watch::ask_once(&batch.ranges);
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
+            section = Some(ahead::section());
             // Behind flights: the title wrote memory that a flight's shaders
             // may write too, and this submission refreshes it. The flights
             // are settled, and the asking made again: the copy-back wrote
@@ -6187,11 +6212,15 @@ impl Host {
                 self.settle_stale(&mut submitted, runs, stale, &batch.ranges);
                 settled += settling.elapsed();
             }
-        } else if behind && !stale_under_flights(runs).is_empty() {
-            let settling = std::time::Instant::now();
-            self.settle(&mut submitted, WHY_STALE);
-            settled += settling.elapsed();
+        } else if behind {
+            section = Some(ahead::section());
+            if !stale_under_flights(runs).is_empty() {
+                let settling = std::time::Instant::now();
+                self.settle_waiting(&mut submitted, WHY_STALE);
+                settled += settling.elapsed();
+            }
         }
+        let section = section.unwrap_or_else(ahead::section);
         split.part(1);
         // What flights in the air may write.
         let air = line().written.clone();
@@ -6264,6 +6293,11 @@ impl Host {
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
+        // What this submission does to host copies is done: refreshes ahead
+        // may run again (the lists read what they hold, which a refresh of
+        // another submission's ranges leaves as the title's contract has it,
+        // as the lane's own refresh of the next submission does).
+        drop(section);
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
         stages::mark(Stage::HeapsWait);

@@ -3455,6 +3455,21 @@ impl Shadow {
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
 
+    /// Whether a thread beside the submitting one may bring the copy up to
+    /// date ahead of the submissions waiting in the line
+    /// (`crate::host::ahead`): a title buffer's copy whose memory is known
+    /// to be watched (by the kernel or by the guards). Then every refresh
+    /// goes through the write-watch journal and under `copied`'s lock
+    /// ([`Shadow::copy_stale`]), so two refreshes of it are one after the
+    /// other and each page carries the asking it was taken at. Not a
+    /// window outside buffers (the arena of `crate::memory` brings those
+    /// up to date on the title's threads too), not memory in place, and not
+    /// one not known to be watched (copied whole, with no lock and no
+    /// asking to tell an older copy from a newer one).
+    pub(crate) fn ahead_ok(&self) -> bool {
+        self.place.is_none() && !self.window && matches!(self.watched.load(Ordering::Relaxed), 1 | GUARDED)
+    }
+
     /// The copy's own number (see the field).
     pub(crate) fn id(&self) -> u64 {
         self.id
