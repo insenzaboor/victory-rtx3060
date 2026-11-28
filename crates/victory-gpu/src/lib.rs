@@ -66,6 +66,8 @@ pub mod memtypes;
 #[cfg(windows)]
 mod port;
 #[cfg(windows)]
+mod pagetile;
+#[cfg(windows)]
 mod port_cbv;
 #[cfg(windows)]
 pub mod port_descriptors;

@@ -104,6 +104,9 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// With `crate::pagetile` (`VICTORY_PAGE_TILES=1`): a window whose
+    /// `buffer` is a reserved buffer on page tiles, and its number there.
+    tiled: Option<u64>,
 }
 
 /// What a copy took of title memory, and when ([`Shadow::copied`]).
@@ -3254,6 +3257,10 @@ impl Drop for Shadow {
             crate::inplace::gone(self.window, self.len);
             return;
         }
+        // Its page tiles go back (nothing reads through the window any more).
+        if let Some(id) = self.tiled {
+            crate::pagetile::dropped(id);
+        }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
         crate::layout_probe::shadow_gone(self.start, self.len);
@@ -3266,7 +3273,10 @@ impl Drop for Shadow {
         }
         if let Some(card) = &mut self.card {
             if window {
-                WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                // (A window on page tiles is not counted there.)
+                if self.tiled.is_none() {
+                    WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                }
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
             }
@@ -3933,6 +3943,11 @@ impl Shadow {
         self.place.is_some()
     }
 
+    /// Of a window on page tiles (`crate::pagetile`): its number there.
+    pub(crate) fn tiled(&self) -> Option<u64> {
+        self.tiled
+    }
+
     /// Whether what shaders read of it is the title's own memory, with
     /// nothing to refresh: in place (`crate::inplace`), never declared
     /// written by shaders, and `VICTORY_UMA_DIRECT=1` (after
@@ -4017,6 +4032,7 @@ impl Shadow {
             changes_only: Default::default(),
             mapped: false,
             place: None,
+            tiled: None,
         }
     }
 
@@ -5373,6 +5389,11 @@ impl Shadow {
         let card = self.card.as_ref()?;
         if card.side.get().is_some() {
             return None;
+        }
+        // A window on page tiles leaves the shared tiles before shaders write
+        // it: what they write is its own (`crate::pagetile::privatize`).
+        if let Some(id) = self.tiled {
+            crate::pagetile::privatize(id);
         }
         let Some((buffer, data)) = make(card.size) else {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -6918,6 +6939,20 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, seen: Option<&mut
     // that made the same window meanwhile wins; this one is dropped.
     drop(map);
     let made = || -> Option<Arc<Shadow>> {
+        // `VICTORY_PAGE_TILES=1`: a window over the title's physical pages is
+        // a reserved buffer on one tile of the card's memory per page, a copy
+        // in the card's memory without a CPU side (`crate::pagetile`).
+        if let Some((buffer, id)) = crate::pagetile::window(start as usize, len as usize) {
+            crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} on page tiles"));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+            shadow.window = true;
+            shadow.card = Some(Card::new(None, len));
+            shadow.tiled = Some(id);
+            no_side_note(true, len, len, true);
+            return Some(Arc::new(shadow));
+        }
         // One buffer in the card's memory, filled by the CPU through the bus.
         if let Some((buffer, data)) = window_mapped_for(len) {
             crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
@@ -6976,6 +7011,12 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, seen: Option<&mut
     }
     if shadow.card.is_some() {
         carded(&shadow);
+    }
+    // On page tiles: all of it goes up with the next submission, sent by the
+    // tiles' hashes (nothing of a page whose tile holds it already).
+    if let Some(id) = shadow.tiled {
+        crate::pagetile::attach(id, &shadow);
+        shadow.resend(0, len as usize);
     }
     note(&shadow);
     windows_changed();

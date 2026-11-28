@@ -403,6 +403,9 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
+    // Before its view goes: no page tile's send reads it after this
+    // (`VICTORY_PAGE_TILES`).
+    crate::pagetile::section_gone(section);
     let whole = {
         let mut v = views_mut();
         let at = v.whole.iter().position(|w| w.0 == section);
@@ -433,12 +436,17 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
     crate::watch::views_mapped(section, offset, len);
+    // Windows on page tiles there follow the page (`VICTORY_PAGE_TILES`).
+    crate::pagetile::remapped(at, len);
 }
 
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
+    // Windows on page tiles there show nothing there any more, or what the
+    // runtime maps next (`VICTORY_PAGE_TILES`).
+    crate::pagetile::remapped(at, len);
     let mut v = views_mut();
     if v.views.is_empty() {
         return;
@@ -718,6 +726,47 @@ pub(crate) fn beside_page(page: usize) -> Option<(usize, [usize; 8])> {
         }
     }
     None
+}
+
+/// The physical page each of the `pages` 64 KiB pages from `at` (a multiple
+/// of 64 KiB) shows: its section's handle and the byte offset of the page
+/// in it; `None` where no view is (`crate::pagetile`). The runtime's own
+/// record, no question to the host.
+pub(crate) fn page_keys(at: usize, pages: usize) -> Vec<Option<(usize, u64)>> {
+    let v = views();
+    (0..pages)
+        .map(|k| {
+            let page = at + k * K64;
+            let (&base, &(bytes, section, offset)) = v.views.range(..=page).next_back()?;
+            let within = page - base;
+            (within < bytes).then(|| (section, offset + (within & !(K64 - 1)) as u64))
+        })
+        .collect()
+}
+
+/// The base of our own view of the whole of `section` ([`beside`]'s), made
+/// if there is none yet: where its pages are read whatever the title maps
+/// where (`crate::pagetile`). `None` if the host gave none, or the section is
+/// not known.
+pub(crate) fn section_base(section: usize) -> Option<usize> {
+    if let Some(w) = views().whole.iter().find(|w| w.0 == section) {
+        return (w.1 != 0).then_some(w.1);
+    }
+    let mut v = views_mut();
+    if let Some(w) = v.whole.iter().find(|w| w.0 == section) {
+        return (w.1 != 0).then_some(w.1);
+    }
+    let &(_, bytes, _) = v.sections.iter().find(|s| s.0 == section)?;
+    // Not while a driver heap's remake holds the address space.
+    let _gate = crate::uma_driver::gate();
+    // SAFETY: the whole of a section the runtime made and has not let go
+    // (`title_memory_section_gone` forgets it first).
+    let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
+    if base == 0 {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "no view of the title's pages beside its own");
+    }
+    v.whole.push((section, base));
+    (base != 0).then_some(base)
 }
 
 /// Whether `[at, at + len)` is private memory, all committed and
