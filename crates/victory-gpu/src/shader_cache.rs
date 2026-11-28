@@ -166,6 +166,12 @@ fn build() -> [u8; 32] {
         if victory_shader::emit::wave32_fixes() {
             bytes.extend_from_slice(b"VICTORY_WAVE32_FIXES=1");
         }
+        // Likewise, only when on: LDS shared within a console wave of a group of several
+        // keeps the console's waves (`VICTORY_LDS_IN_WAVE=1`, found by the GDK shader
+        // corpus's `lds_in_wave`).
+        if victory_shader::emit::lds_in_wave() {
+            bytes.extend_from_slice(b"VICTORY_LDS_IN_WAVE=1");
+        }
         // Likewise, only when on: the paired form of wave64 compute programs on 32-lane
         // hosts, each console wave one host wave whose threads carry two lanes each
         // (`VICTORY_WAVE_PAIRS=1`, proneonn/Vertex 26600c6 by way of MoonYueya/VIctory-Kira

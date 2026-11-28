@@ -26,7 +26,15 @@ pub mod structure;
 /// translated before is kept across the rebuild. `victory shaders`
 /// translates again what an earlier build of the translator cached and says
 /// how many came out different: if any did, the bump was due.
-pub const TRANSLATOR_VERSION: u32 = 2;
+///
+/// 3: fixes the GDK shader corpus found (`emit::corpus_tests`): `v_msad_u8`
+/// masks on its reference (src0); a console wave64 group that is not a whole
+/// number of host waves gives its partial host wave the last console threads;
+/// a console wave with no upper half (a group of 96) reduces over its lower
+/// half alone; a vertex program reading `v2` only as a half-write's kept half
+/// no longer stops at "the primitive id"; `v_fma_mix*` of a zero product and
+/// the +0 constant gives +0 (the host dropped the addend and kept -0).
+pub const TRANSLATOR_VERSION: u32 = 3;
 
 pub use dxbc::{Container, FourCC, Part};
 pub use dxil::{DxilProgram, ShaderKind, XboxExtras};

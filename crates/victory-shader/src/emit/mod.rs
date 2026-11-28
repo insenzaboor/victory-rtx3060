@@ -86,6 +86,8 @@
 mod bitcode;
 mod container;
 #[cfg(all(test, windows))]
+mod corpus_tests;
+#[cfg(all(test, windows))]
 mod cube_lod_tests;
 #[cfg(all(test, windows))]
 mod diff_tests;
@@ -124,7 +126,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use link::{link_mesh, mesh_fits};
-pub use loose_lds::{wave32_fixes, wave_lds_loose};
+pub use loose_lds::{lds_in_wave, wave32_fixes, wave_lds_loose};
 pub use sampler::{StaticSampler, aniso_point_on as sampler_aniso_point, anisotropic as sampler_anisotropic, is_aniso_point as sampler_is_aniso_point};
 pub use lower::{div_fixup_order, host_settings, nan_scrub, set_host_max_wave, set_host_rdna, set_thread_max_wave, thread_ticket};
 pub use rect::rect_list_gs;
