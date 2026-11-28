@@ -1926,6 +1926,8 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 /// (Arguments may be what earlier shaders wrote from here on:
 /// `State::synced`.)
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
+    // Whether it writes the GPU's cache back (a point the CPU may count on).
+    crate::coherency::list_sync(flags, address, size);
     #[cfg(windows)]
     {
         with_state(this, |_, state| state.synced());
@@ -2533,12 +2535,15 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
 
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
-/// GPU timestamp instead (64-bit form), flag 2 the system timestamp.
-extern "system" fn write32(this: This, address: u64, value: u32, _flush: u32, _flags: u32) {
+/// GPU timestamp instead (64-bit form), flag 2 the system timestamp. The
+/// flush flags say whether the GPU's cache is written back before the value
+/// (`crate::coherency`, counted).
+extern "system" fn write32(this: This, address: u64, value: u32, flush: u32, _flags: u32) {
+    crate::coherency::value_write(flush);
     defer_write(this, address, Written::Value(u64::from(value)), 4);
     value_written(this, address, u64::from(value));
 }
-extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, flags: u32) {
+extern "system" fn write64(this: This, address: u64, value: u64, flush: u32, flags: u32) {
     const GPU_TIMESTAMP: u32 = 1;
     const SYSTEM_TIMESTAMP: u32 = 2;
     let what = match flags {
@@ -2546,6 +2551,9 @@ extern "system" fn write64(this: This, address: u64, value: u64, _flush: u32, fl
         SYSTEM_TIMESTAMP => Written::SystemTimestamp,
         _ => Written::Value(value),
     };
+    if matches!(what, Written::Value(_)) {
+        crate::coherency::value_write(flush);
+    }
     defer_write(this, address, what, 8);
     if let Written::Value(value) = what {
         value_written(this, address, value);

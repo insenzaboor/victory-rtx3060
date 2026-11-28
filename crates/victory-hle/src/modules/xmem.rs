@@ -136,7 +136,10 @@ fn virtual_alloc(
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
         HighestEndingAddress: highest as *mut c_void,
-        Alignment: if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M {
+        // 2 MiB pages, or the XMem flag that asks for a 2 MiB aligned address.
+        Alignment: if kind & (PAGES_2M | PAGES_64K_BIT) == PAGES_2M
+            || flags & victory_gpu::memtypes::xmem_flags::ALIGN_2MB != 0
+        {
             2 * MIB
         } else {
             0
@@ -155,7 +158,11 @@ fn virtual_alloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
-            // Part of a placeholder the title split: it stays one.
+            // Part of a placeholder the title split: it stays one. Its
+            // protection is the one the title gives now: a placeholder's
+            // own is no access whatever its pages will be.
+            title_memory_retyped(base, size, asked, kind);
+            note_protection(asked, kind, flags, base as usize, size);
             return base;
         }
         protect = PAGE_NOACCESS;
@@ -221,7 +228,13 @@ fn virtual_alloc(
         && kind & MEM_COMMIT != 0
         && protect == PAGE_READWRITE
         && victory_gpu::uma_driver::on()
-        && victory_gpu::uma_driver::title_allocation(at as usize, size, asked & !0x7ff != 0)
+        // GPU memory: graphics XMem flags and a GPU access bit (0x800 alone
+        // is no GPU access, nor are the coherent and uncached modifiers).
+        && victory_gpu::uma_driver::title_allocation(
+            at as usize,
+            size,
+            victory_gpu::memtypes::gpu_access(asked) && victory_gpu::memtypes::xmem_flags::graphics(flags),
+        )
             == victory_gpu::uma_driver::Allocation::Gone
     {
         at = allocate();
@@ -267,8 +280,30 @@ fn virtual_alloc(
         // host's has none of them), and whether it is committed now.
         victory_gpu::title_memory_reserved(at as usize, size, asked, !placeholder && kind & MEM_COMMIT != 0);
     }
+    if !at.is_null() && !constrained && !placeholder {
+        // A placeholder replaced at the title's address, or a commit inside
+        // an earlier reservation: the pages' type from now on.
+        title_memory_retyped(base, size, asked, kind);
+    }
     note_protection(asked, kind, flags, at as usize, size);
     at
+}
+
+/// The title gave `[base, base + size)` the console protection `asked` by
+/// replacing a placeholder there (`MEM_REPLACE_PLACEHOLDER` in `kind`) or by
+/// committing it inside a reservation: noted for the GPU side's memory
+/// types (`victory_gpu::memtypes`, which keeps the reservation's CPU cache
+/// attributes for a commit, as the console does) and the layout probe.
+fn title_memory_retyped(base: *mut c_void, size: usize, asked: u32, kind: u32) {
+    let at = base as usize;
+    if kind & MEM_REPLACE_PLACEHOLDER != 0 {
+        victory_gpu::memtypes::title_memory_replaced(at, size, asked, kind & MEM_COMMIT != 0);
+    } else if kind & MEM_COMMIT != 0 {
+        victory_gpu::memtypes::title_memory_committed(at, size, asked);
+    } else {
+        return;
+    }
+    victory_gpu::layout_probe::title_retyped(at, size, asked);
 }
 
 /// What the title asks its memory to be (the console's protection, with the
@@ -412,13 +447,21 @@ pub extern "system" fn XMemFree(address: *mut c_void, attributes: u64) {
 pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_void {
     use victory_gpu::layout_probe::{Origin, title_allocated_coded};
     if attributes & ALLOC_32BIT != 0 {
-        // As `XMemVirtualAlloc`, counted as what it is.
+        // As `XMemVirtualAlloc`, counted as what it is, with the protection
+        // the system's allocator gives the memory type (the GPU side records
+        // it; the host takes the CPU's part, read and write, either way). A
+        // type the system refuses is served as plain graphics memory.
+        let (protect, graphics) = victory_gpu::memtypes::xalloc_protection(
+            victory_gpu::memtypes::xalloc_memory_type(attributes),
+        )
+        .unwrap_or((PAGE_READWRITE, true));
+        let flags = if graphics { GRAPHICS } else { 1 } | ADDRESS_32BIT;
         let at = virtual_alloc(
             std::ptr::null_mut(),
             size,
             MEM_RESERVE | MEM_COMMIT,
-            GRAPHICS | ADDRESS_32BIT,
-            PAGE_READWRITE,
+            flags,
+            protect,
             victory_gpu::title_memory_allocated,
         );
         if !at.is_null() {
