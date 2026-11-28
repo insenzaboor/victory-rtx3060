@@ -115,6 +115,13 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if !wanted(start, len) {
         return None;
     }
+    // `VICTORY_PORT_DRIVER=1`: the 32-bit heap's pages live in a driver heap
+    // at their own addresses (no views to open), and copies of them stay,
+    // found by the write watch (level 2 would place them there).
+    if crate::uma_driver::homed(start as usize, len as usize) {
+        crate::uma_driver::home_copied();
+        return None;
+    }
     let host = crate::host::host()?;
     match place_in(&host.device, start, len) {
         Ok(placed) => {
@@ -190,9 +197,13 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
     if first > at || first + bytes < end || offset % K64 != 0 {
         return Err((3, format!("the stretch {first:#x}+{bytes:#x} does not hold it")));
     }
+    // Not while a driver heap's remake holds the address space
+    // (`crate::uma_driver`).
+    let gate = crate::uma_driver::gate();
     // SAFETY: the section of a view the title has; the runtime keeps its
     // handle open while a view of it is there, and the range is inside it.
     let view = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, (offset >> 32) as u32, offset as u32, bytes as usize) }.Value as usize;
+    drop(gate);
     if view == 0 {
         return Err((5, format!("no view of the stretch: {}", std::io::Error::last_os_error())));
     }
@@ -309,6 +320,9 @@ pub(crate) fn log(frames: f64) {
         s[6],
         s[7],
     );
+    if let Some(line) = crate::uma_driver::home_line() {
+        tracing::info!("{line}");
+    }
 }
 
 #[cfg(test)]

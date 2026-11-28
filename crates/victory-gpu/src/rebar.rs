@@ -82,8 +82,10 @@ pub(crate) fn direct() -> bool {
                 tracing::info!(
                     budget_mb = most() >> 20,
                     write_through = write_through(),
+                    no_cpu_side = crate::shadow::card_no_cpu_side(),
                     "resizable BAR: VICTORY_REBAR_DIRECT in force: card sides of host copies are made in card memory the CPU \
-                     maps, and refreshes write title bytes straight into them"
+                     maps, and refreshes write title bytes straight into them (from the CPU side; of a copy without one, \
+                     VICTORY_CARD_NO_CPU_SIDE, from title memory)"
                 );
                 true
             }
