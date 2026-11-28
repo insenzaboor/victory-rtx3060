@@ -147,6 +147,41 @@ written before the host exists, so it cannot use the first.
 - **Shader-written ranges.** Pending ranges are never refreshed (`update`
   skips them), so no direct write races a shader of a flight.
 
+### With `VICTORY_CARD_NO_CPU_SIDE`
+
+`VICTORY_CARD_NO_CPU_SIDE=1` (`docs/design/card-no-cpu-side.md`) makes copies
+on the card without a CPU side, and this design takes the CPU side as its
+reference. The two switches still work together, with no start-up choice
+between them. The rule:
+
+- **A copy without a CPU side writes from title memory.** Such a copy has no
+  reference to keep: nothing compares against a CPU side it does not have
+  (`dword_runs`, the landing echo, `card_merge`, `card_merge_relay` and
+  `land_card` all skip a sideless copy). So when its card side is direct, a
+  refresh (`copy_with(.., true)`) reads its runs from title memory straight
+  into the mapping (`shadow::title_run`, the same read a send of that copy
+  makes). Otherwise, without the switch, it would note them to be sent from
+  title memory. The rest of the direct rules apply unchanged:
+  - what a send in the air holds is sent again (`split_runs`);
+  - `copy_with(.., false)` (the title's buffer copies done on the CPU) still
+    sends, in queue order;
+  - runs are noted for the relay.
+
+  Such a copy has no hashes, so it has nothing to rehash.
+- **A copy that gets a CPU side follows the CPU-side rules from then on.**
+  Its CPU side is made at its first declared shader write, or when the
+  structure builder stores in it (`card_side_now`). The side is filled from
+  title memory and the whole copy is sent up. From then on refreshes write the
+  CPU side, and copy from it into the mapping, as for any copy. In
+  `card_before` the CPU sides are made *before* the sends are noted as in the
+  air (`card_in_air`). So that whole-copy send is in the air too, and no
+  refresh writes under it until the card has run it.
+- **Unchanged.** Copies by address (`by_address`) keep their CPU side under
+  both switches. Windows on page tiles (`VICTORY_PAGE_TILES`) are never direct:
+  their sends are cut by the tiles' hashes.
+
+Both refusals still apply. `VICTORY_UPCOPY_CHECK` turns both switches down.
+
 ### Caveats followed
 
 - **Sequential, write-combined, never read back.** GPU upload heaps are
@@ -196,7 +231,11 @@ These are estimates, not measurements.
   - what a send in the air holds is sent again, and the rest is written;
   - `copy_with(.., false)` (the title's buffer copies) sends and never writes
     the card side;
-  - a hashed copy notes its direct runs for rehashing.
+  - a hashed copy notes its direct runs for rehashing;
+  - a copy without a CPU side (`VICTORY_CARD_NO_CPU_SIDE`) is written from
+    title memory, and what a send in the air holds and the title's buffer
+    copies are still sent;
+  - once that copy is given its CPU side, it is written from that side.
 
 ## After the reboot
 

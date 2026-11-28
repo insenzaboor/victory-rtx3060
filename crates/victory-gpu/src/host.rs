@@ -438,6 +438,8 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
+    // What windows on page tiles did (`VICTORY_PAGE_TILES`).
+    crate::pagetile::tick();
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -4225,6 +4227,12 @@ mod panel;
 mod place;
 mod send;
 pub(crate) use send::{goes_as_words, words_under};
+
+/// Whether the sends of copies in the card's memory are taken into memory of
+/// the submission's own (`VICTORY_SEND_OWN`).
+pub(crate) fn send_own() -> bool {
+    send::own()
+}
 #[cfg(feature = "diagnostics")]
 pub(crate) mod spans;
 mod torn;
@@ -4816,18 +4824,42 @@ impl Host {
             }
             None => 0,
         };
+        // Windows on page tiles (`VICTORY_PAGE_TILES`) follow the pages the
+        // title mapped anew, ahead of this submission's sends and lists.
+        crate::pagetile::before_sends(&self.queue);
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let mut dirty = crate::shadow::card_dirty(sent_as);
+        gathering.end();
+        // `VICTORY_CARD_NO_CPU_SIDE`: a copy without a CPU side that this
+        // submission's shaders may write (or that the structure builder may
+        // store in) is given one now, and goes up whole from it ahead of the
+        // lists, before its hashes are made below.
+        if crate::shadow::card_no_cpu_side() {
+            let wanting: Vec<Arc<crate::shadow::Shadow>> = declared
+                .iter()
+                .map(|d| d.0.clone())
+                .chain(looked.iter().map(|l| l.0.clone()))
+                .chain(crate::shadow::side_wanted())
+                .collect();
+            for shadow in wanting {
+                if let Some(whole) = shadow.card_side_now(sent_as) {
+                    match dirty.iter_mut().find(|(s, _)| Arc::ptr_eq(s, &shadow)) {
+                        Some((_, ranges)) => *ranges = whole,
+                        None => dirty.push((shadow, whole)),
+                    }
+                }
+            }
+        }
         // With card sides the CPU writes (`crate::rebar`, VICTORY_REBAR_DIRECT):
         // what refreshes wrote straight into sides the card keeps hashes of,
         // to be hashed again here (nothing is copied for it); and the sends
         // taken now are in the air until `next_signal`, so that no refresh
-        // writes over what they are still to put there.
+        // writes over what they are still to put there. (After the CPU sides
+        // made just above: the whole copy each sends up is in the air too.)
         let mut rehash = crate::shadow::card_rehash();
         for (shadow, ranges) in &dirty {
             shadow.card_in_air(next_signal, ranges);
         }
-        gathering.end();
         if declared.is_empty() && dirty.is_empty() && looked.is_empty() && rehash.is_empty() {
             return None;
         }
@@ -4884,7 +4916,12 @@ impl Host {
                         let Some((staging, before, _)) = shadow.card_sides() else {
                             continue;
                         };
-                        if own.is_none() {
+                        // (A copy without a CPU side has its sends taken into
+                        // the submission's own memory, `send::take`: the
+                        // switch is turned down without that.)
+                        if own.is_none()
+                            && let Some(staging) = staging
+                        {
                             for &(a, b) in ranges {
                                 list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
                             }
@@ -9576,19 +9613,23 @@ impl Batch {
 /// reports an unmapped page instead of faulting. Asking `VirtualQuery` first
 /// cost about 2 ms per copy in the title's big pools (it walks the page
 /// tables to the region's end), which made copies run at 100-200 MB/s.
-pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) {
+///
+/// True if the kernel copied all of it in one piece: the destination then
+/// holds the source's bytes. False if it was left alone, or if some of it was
+/// copied piece by piece (some pieces may not have been written).
+pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: bool) -> bool {
     #[cfg(feature = "diagnostics")]
     match crate::copystat::mode() {
         1 => {
             // SAFETY: timing only: the caller vouches for the source.
             unsafe { std::ptr::copy(src, dst, len) };
-            return;
+            return true;
         }
-        2 => return,
+        2 => return false,
         _ => {}
     }
     if len == 0 {
-        return;
+        return true;
     }
     // A title destination that is not all mapped is left alone. Asking
     // Windows first (`VirtualQuery`) walks the page tables to the end of
@@ -9601,7 +9642,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     let ask_first = title_dst
         && *ASK.get_or_init(|| std::env::var_os("VICTORY_COPY_ASK").is_some_and(|v| v == "1"));
     if ask_first && !crate::texture::committed(dst, len) {
-        return;
+        return false;
     }
     if title_dst {
         // The kernel writes the destination: it must not be guarded, and it
@@ -9618,14 +9659,14 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
     if whole {
-        return;
+        return true;
     }
     // The copy failed: a source page is not there, or the destination is
     // not all mapped. Then the destination stays as it is (the kernel may
     // have written its first pages).
     if title_dst && !ask_first && !crate::texture::committed(dst, len) {
         crate::watch::lost("a copy of the title's", dst as usize, len);
-        return;
+        return false;
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::Fallbacks, 1);
@@ -9638,6 +9679,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::SparseUs, sparse.elapsed().as_micros() as u64);
+    false
 }
 
 /// After a failed bulk read into host memory, skip contiguous holes. Never
@@ -10520,6 +10562,22 @@ impl Meter {
                     per_frame(5),
                     per_frame(6) / 1e3
                 );
+                if crate::shadow::card_no_cpu_side() {
+                    let side = crate::shadow::no_side_stats();
+                    let [read, runs] = [0, 1].map(|i| send::TITLE_READS[i].load(Ordering::Relaxed));
+                    tracing::info!(
+                        "host copies in the card's memory without a CPU side (VICTORY_CARD_NO_CPU_SIDE=1): {} of them, {} MB \
+                         of CPU sides not held; {} given their CPU side later for shader writes ({} MB); since the start {} MB \
+                         sent up from title memory in {} runs; upload ring kept {} MB",
+                        side[0] + side[3],
+                        (side[2] + side[5]) >> 20,
+                        side[6],
+                        side[7] >> 20,
+                        read >> 20,
+                        runs,
+                        crate::shadow::card_upload_ring_mb(),
+                    );
+                }
             }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(

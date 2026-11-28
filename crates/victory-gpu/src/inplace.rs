@@ -89,6 +89,22 @@ pub(crate) fn level() -> u8 {
     *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
+/// `VICTORY_INPLACE_CONSTANTS`: 0 (unset) off, 1 on. Steps done on the card
+/// (`host::card_steps`, `VICTORY_CARD_STEPS`) may read title memory in place
+/// (this file's windows and buffers, renderer port 1's regions) as their
+/// source: the card reads the title's own bytes there, behind the flights
+/// that write them. Off, such a step is refused ("no host copy holds all of
+/// it") and the submission waits for its flights. After
+/// Maykzera/victory-rtx3060 e67ab0708 (and fxceless bcc542151, whose
+/// constants heap in place made the refusal show): on an RTX 3060 + 5600X
+/// the waits went (30-40 ms a frame) and the run went 15-16 -> 17.2 fps.
+/// Worth anything only with title memory in place (`VICTORY_INPLACE` at 1
+/// or 2, or `VICTORY_PORT_CONSTANTS=1`).
+pub(crate) fn constants_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("VICTORY_INPLACE_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
+}
+
 /// The most title memory in place at once, in bytes
 /// (`VICTORY_INPLACE_MB`, 4096): opening locks the pages into the PC's
 /// memory, also those the title never touched.
@@ -136,6 +152,18 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
 pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     if level() < if window { 1 } else { 2 } {
         return None;
+    }
+    // The 32-bit heap at home in a driver heap (`VICTORY_PORT_DRIVER=1`):
+    // copied over the write watch, never imported.
+    if crate::uma_driver::homed(start as usize, len as usize) {
+        return None;
+    }
+    // A title allocation made a driver heap (`VICTORY_UMA_DRIVER=1`): a
+    // buffer in that heap, nothing imported (or pinned: the heap is resident
+    // already).
+    if let Some(placed) = crate::uma_driver::place_for(start, len) {
+        counted(window, len);
+        return Some(placed);
     }
     // View memory: known from the runtime without asking Windows.
     if cover(start as usize, len as usize) != Cover::None {
@@ -219,6 +247,9 @@ fn say() {
         s[6],
         s[7]
     );
+    if let Some(line) = crate::uma_driver::line() {
+        tracing::info!("{line}");
+    }
 }
 
 /// What a heap is opened on.
@@ -261,9 +292,19 @@ fn buffer_desc(size: u64, flags: D3D12_RESOURCE_FLAGS) -> D3D12_RESOURCE_DESC {
 /// A buffer of `size` bytes at `offset` (a multiple of 64 KiB) of an
 /// opened heap, which shaders may read and write, in the common state.
 pub(crate) fn place(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size: u64) -> windows::core::Result<ID3D12Resource> {
+    place_with(device, heap, offset, size, true)
+}
+
+/// [`place`] in any heap: `cross_adapter` for a heap opened on memory the
+/// process has (cross-adapter shared), not for a driver heap of ours
+/// (`crate::uma_driver`).
+pub(crate) fn place_with(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size: u64, cross_adapter: bool) -> windows::core::Result<ID3D12Resource> {
     let mut placed: Option<ID3D12Resource> = None;
-    // The heap is cross-adapter shared, so the buffer must say so too.
-    let flags = D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER | D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    // A cross-adapter shared heap: the buffer must say so too.
+    let mut flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+    if cross_adapter {
+        flags |= D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER;
+    }
     // SAFETY: plain creation in a live heap.
     unsafe { device.CreatePlacedResource(heap, offset, &buffer_desc(size, flags), D3D12_RESOURCE_STATE_COMMON, None, &mut placed)? };
     placed.ok_or_else(windows::core::Error::empty)
@@ -322,6 +363,9 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 /// The runtime lets go of a section, and of its handle: no view the title
 /// sees is of it any more, and [`beside`]'s view goes.
 pub fn title_memory_section_gone(section: usize) {
+    // Before its view goes: no page tile's send reads it after this
+    // (`VICTORY_PAGE_TILES`).
+    crate::pagetile::section_gone(section);
     let whole = {
         let mut v = views_mut();
         let at = v.whole.iter().position(|w| w.0 == section);
@@ -352,12 +396,17 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
     crate::watch::views_mapped(section, offset, len);
+    // Windows on page tiles there follow the page (`VICTORY_PAGE_TILES`).
+    crate::pagetile::remapped(at, len);
 }
 
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
+    // Windows on page tiles there show nothing there any more, or what the
+    // runtime maps next (`VICTORY_PAGE_TILES`).
+    crate::pagetile::remapped(at, len);
     let mut v = views_mut();
     if v.views.is_empty() {
         return;
@@ -596,6 +645,8 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
         Some(w) => w.1,
         None => {
             let &(_, bytes, _) = v.sections.iter().find(|s| s.0 == section)?;
+            // Not while a driver heap's remake holds the address space.
+            let _gate = crate::uma_driver::gate();
             // SAFETY: the whole of a section the runtime made; a view the
             // title sees is of it, so its handle is open.
             let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
@@ -637,6 +688,47 @@ pub(crate) fn beside_page(page: usize) -> Option<(usize, [usize; 8])> {
     None
 }
 
+/// The physical page each of the `pages` 64 KiB pages from `at` (a multiple
+/// of 64 KiB) shows: its section's handle and the byte offset of the page
+/// in it; `None` where no view is (`crate::pagetile`). The runtime's own
+/// record, no question to the host.
+pub(crate) fn page_keys(at: usize, pages: usize) -> Vec<Option<(usize, u64)>> {
+    let v = views();
+    (0..pages)
+        .map(|k| {
+            let page = at + k * K64;
+            let (&base, &(bytes, section, offset)) = v.views.range(..=page).next_back()?;
+            let within = page - base;
+            (within < bytes).then(|| (section, offset + (within & !(K64 - 1)) as u64))
+        })
+        .collect()
+}
+
+/// The base of our own view of the whole of `section` ([`beside`]'s), made
+/// if there is none yet: where its pages are read whatever the title maps
+/// where (`crate::pagetile`). `None` if the host gave none, or the section is
+/// not known.
+pub(crate) fn section_base(section: usize) -> Option<usize> {
+    if let Some(w) = views().whole.iter().find(|w| w.0 == section) {
+        return (w.1 != 0).then_some(w.1);
+    }
+    let mut v = views_mut();
+    if let Some(w) = v.whole.iter().find(|w| w.0 == section) {
+        return (w.1 != 0).then_some(w.1);
+    }
+    let &(_, bytes, _) = v.sections.iter().find(|s| s.0 == section)?;
+    // Not while a driver heap's remake holds the address space.
+    let _gate = crate::uma_driver::gate();
+    // SAFETY: the whole of a section the runtime made and has not let go
+    // (`title_memory_section_gone` forgets it first).
+    let base = unsafe { mem::MapViewOfFile(section as _, mem::FILE_MAP_WRITE, 0, 0, bytes as usize) }.Value as usize;
+    if base == 0 {
+        tracing::warn!(error = %std::io::Error::last_os_error(), "no view of the title's pages beside its own");
+    }
+    v.whole.push((section, base));
+    (base != 0).then_some(base)
+}
+
 /// Whether `[at, at + len)` is private memory, all committed and
 /// read-write: what [`From::Part`] takes. One question to Windows (it
 /// walks the page tables to the end of the pages that share the first
@@ -671,7 +763,15 @@ pub(crate) struct Rig {
     fence: ID3D12Fence,
     done: u64,
     event: HANDLE,
+    /// [`Rig::load_ms`]'s root signature, pipeline and the buffer its
+    /// shader may write, made at its first call.
+    loads: Option<(ID3D12RootSignature, ID3D12PipelineState, ID3D12Resource)>,
 }
+
+/// The threads of [`Rig::load_ms`]'s dispatch: 1,024 groups of 64, more
+/// than an RTX 3060 holds at once (28 SMs of 1,536), so that the loads of
+/// one wait while others are in the air.
+pub(crate) const LOAD_THREADS: u32 = 1024 * 64;
 
 impl Drop for Rig {
     fn drop(&mut self) {
@@ -693,7 +793,7 @@ impl Rig {
             list.Close()?;
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             let event = CreateEventW(None, false, false, None)?;
-            Ok(Rig { device: device.clone(), queue, allocator, list, fence, done: 0, event })
+            Ok(Rig { device: device.clone(), queue, allocator, list, fence, done: 0, event, loads: None })
         }
     }
 
@@ -758,7 +858,7 @@ impl Rig {
 
     /// A compute shader stores, through a root unordered-access view at
     /// `gpu`, the sum of the buffer's first two words in its third.
-    fn shade(&mut self, gpu: u64) -> windows::core::Result<()> {
+    pub(crate) fn shade(&mut self, gpu: u64) -> windows::core::Result<()> {
         const SOURCE: &str = "#define RS \"UAV(u0)\"\nRWByteAddressBuffer b : register(u0);\n[RootSignature(RS)]\n[numthreads(1, 1, 1)]\nvoid main() { b.Store(8, b.Load(0) + b.Load(4)); }\n";
         let mut code: Option<ID3DBlob> = None;
         // SAFETY: the source and names live through the call; then the
@@ -786,7 +886,7 @@ impl Rig {
 
     /// Milliseconds the card takes to copy `bytes` of `from` into its own
     /// memory, the best of three.
-    fn copy_ms(&mut self, from: &ID3D12Resource, bytes: u64) -> windows::core::Result<f64> {
+    pub(crate) fn copy_ms(&mut self, from: &ID3D12Resource, bytes: u64) -> windows::core::Result<f64> {
         let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
         let mut to: Option<ID3D12Resource> = None;
         // SAFETY: plain creation.
@@ -799,6 +899,91 @@ impl Rig {
             let started = std::time::Instant::now();
             // SAFETY: two live buffers of `bytes` bytes or more.
             self.run(|list| unsafe { list.CopyBufferRegion(&to, 0, from, 0, bytes) })?;
+            best = best.min(started.elapsed().as_secs_f64() * 1000.0);
+        }
+        Ok(best)
+    }
+
+    /// A buffer of `bytes` in the card's own memory (zeros), for
+    /// [`Rig::load_ms`] to read beside title memory.
+    pub(crate) fn card(&self, bytes: u64) -> windows::core::Result<ID3D12Resource> {
+        self.committed(D3D12_HEAP_TYPE_DEFAULT, bytes, D3D12_RESOURCE_STATE_COMMON)
+    }
+
+    /// Milliseconds a compute shader takes for `steps` dependent scattered
+    /// 16-byte loads in each of [`LOAD_THREADS`] threads, over the first
+    /// `bytes` (a power of two, 16 or more) of `src`, the best of three: wall
+    /// time around a fenced run. Each load's address waits for the one
+    /// before (latency-bound, as XCL's slow programs were), so the time is
+    /// what reads of that memory cost a shader, which the copy engine's rate
+    /// does not show. `src` is read through a root shader-resource view
+    /// (buffers in the common state are promoted).
+    pub(crate) fn load_ms(&mut self, src: &ID3D12Resource, bytes: u64, steps: u32) -> windows::core::Result<f64> {
+        const SOURCE: &str = "#define RS \"SRV(t0), UAV(u0), RootConstants(num32BitConstants=2, b0)\"\n\
+            ByteAddressBuffer src : register(t0);\n\
+            RWByteAddressBuffer dst : register(u0);\n\
+            cbuffer c : register(b0) { uint mask; uint steps; };\n\
+            [RootSignature(RS)]\n\
+            [numthreads(64, 1, 1)]\n\
+            void main(uint id : SV_DispatchThreadID) {\n\
+                uint at = id * 2654435761u, sum = 0;\n\
+                for (uint i = 0; i < steps; i++) {\n\
+                    uint4 v = src.Load4((at & mask) << 4);\n\
+                    sum += v.x ^ v.w;\n\
+                    at = at * 1664525u + 1013904223u + v.y;\n\
+                }\n\
+                if (sum == 0x12345678u) dst.Store(0, sum);\n\
+            }\n";
+        if !bytes.is_power_of_two() || bytes < 16 {
+            return Err(windows::core::Error::from_hresult(windows::Win32::Foundation::E_INVALIDARG));
+        }
+        if self.loads.is_none() {
+            let mut code: Option<ID3DBlob> = None;
+            // SAFETY: as in `shade`.
+            let made = unsafe {
+                D3DCompile(SOURCE.as_ptr().cast(), SOURCE.len(), s!("loads"), None, None, s!("main"), s!("cs_5_1"), 0, 0, &mut code, None)?;
+                let code = code.ok_or_else(windows::core::Error::empty)?;
+                let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+                let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
+                let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                    ..Default::default()
+                })?;
+                (root, pso)
+            };
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let mut dst: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation.
+            unsafe {
+                self.device.CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &buffer_desc(256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS),
+                    D3D12_RESOURCE_STATE_COMMON,
+                    None,
+                    &mut dst,
+                )?
+            };
+            self.loads = Some((made.0, made.1, dst.ok_or_else(windows::core::Error::empty)?));
+        }
+        let (root, pso, dst) = self.loads.clone().ok_or_else(windows::core::Error::empty)?;
+        let constants = [(bytes / 16 - 1) as u32, steps];
+        // SAFETY: live buffers.
+        let (src_gpu, dst_gpu) = unsafe { (src.GetGPUVirtualAddress(), dst.GetGPUVirtualAddress()) };
+        let mut best = f64::MAX;
+        for _ in 0..3 {
+            let started = std::time::Instant::now();
+            // SAFETY: an open list of ours; the views name live buffers, the
+            // reads stay in the first `bytes` of `src`.
+            self.run(|list| unsafe {
+                list.SetComputeRootSignature(&root);
+                list.SetPipelineState(&pso);
+                list.SetComputeRootShaderResourceView(0, src_gpu);
+                list.SetComputeRootUnorderedAccessView(1, dst_gpu);
+                list.SetComputeRoot32BitConstants(2, 2, constants.as_ptr().cast(), 0);
+                list.Dispatch(LOAD_THREADS / 64, 1, 1);
+            })?;
             best = best.min(started.elapsed().as_secs_f64() * 1000.0);
         }
         Ok(best)
