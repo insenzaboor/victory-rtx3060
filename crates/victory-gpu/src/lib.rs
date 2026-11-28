@@ -59,6 +59,8 @@ pub mod memtypes;
 #[cfg(windows)]
 mod port;
 #[cfg(windows)]
+mod pagetile;
+#[cfg(windows)]
 mod land;
 pub mod list;
 pub mod object;

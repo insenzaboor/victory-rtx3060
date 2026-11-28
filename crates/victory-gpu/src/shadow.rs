@@ -105,6 +105,9 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// With `crate::pagetile` (`VICTORY_PAGE_TILES=1`): a window whose
+    /// `buffer` is a reserved buffer on page tiles, and its number there.
+    tiled: Option<u64>,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -3230,6 +3233,10 @@ impl Drop for Shadow {
             crate::inplace::gone(self.window, self.len);
             return;
         }
+        // Its page tiles go back (nothing reads through the window any more).
+        if let Some(id) = self.tiled {
+            crate::pagetile::dropped(id);
+        }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
         crate::layout_probe::shadow_gone(self.start, self.len);
@@ -3245,7 +3252,10 @@ impl Drop for Shadow {
         }
         if let Some(card) = &mut self.card {
             if window {
-                WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                // (A window on page tiles is not counted there.)
+                if self.tiled.is_none() {
+                    WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                }
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
             }
@@ -3827,6 +3837,11 @@ impl Shadow {
         self.place.is_some()
     }
 
+    /// Of a window on page tiles (`crate::pagetile`): its number there.
+    pub(crate) fn tiled(&self) -> Option<u64> {
+        self.tiled
+    }
+
     /// Offset of a title address from the buffer's start.
     pub(crate) fn offset(&self, address: u64) -> u64 {
         address - self.start + self.place.as_ref().map_or(0, |place| place.1)
@@ -3899,6 +3914,7 @@ impl Shadow {
             wc: AtomicU8::new(0),
             mapped: false,
             place: None,
+            tiled: None,
         }
     }
 
@@ -5198,6 +5214,11 @@ impl Shadow {
         if card.side.get().is_some() {
             return None;
         }
+        // A window on page tiles leaves the shared tiles before shaders write
+        // it: what they write is its own (`crate::pagetile::privatize`).
+        if let Some(id) = self.tiled {
+            crate::pagetile::privatize(id);
+        }
         let Some((buffer, data)) = make(card.size) else {
             static SAID: std::sync::Once = std::sync::Once::new();
             SAID.call_once(|| {
@@ -6374,6 +6395,28 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     // window is the title's own memory, with nothing to copy.
     if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
         let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+        note(&shadow);
+        map.insert((start, len), shadow.clone());
+        return Some(shadow);
+    }
+    // `VICTORY_PAGE_TILES=1`: a window over the title's physical pages is a
+    // reserved buffer on one tile of the card's memory per page, a copy in
+    // the card's memory without a CPU side (`crate::pagetile`). All of it
+    // goes up with the next submission, sent by the tiles' hashes (nothing
+    // of a page whose tile holds it already).
+    if let Some((buffer, id)) = crate::pagetile::window(start as usize, len as usize) {
+        crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} on page tiles"));
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        shadow.window = true;
+        shadow.card = Some(Card::new(None, len));
+        shadow.tiled = Some(id);
+        no_side_note(true, len, len, true);
+        let shadow = Arc::new(shadow);
+        carded(&shadow);
+        crate::pagetile::attach(id, &shadow);
+        shadow.resend(0, len as usize);
         note(&shadow);
         map.insert((start, len), shadow.clone());
         return Some(shadow);
