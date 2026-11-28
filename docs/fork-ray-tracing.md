@@ -62,6 +62,17 @@ shaders and emulates the one instruction.
    also keeps the builder's stores out of title memory, for a first test). A
    partly working builder wrote garbage bounds into title memory and crashed
    the title.
+6. **The builder's inputs, left out while it is off** (`VICTORY_BVH_INPUT_SKIP=1`,
+   off by default; `2` also leaves out the hair's geometry pass). Some 41
+   compute programs pose, deform or unpack geometry only for the builder: the
+   `CSComputeSkinning*` entry points of `bvh_skinning`, and the hashes
+   ZigZagBoi1/ScarlettPort #399 found (45-90 dispatches a frame in the
+   cell). With the builder off nothing reads what they write, so their
+   dispatches are dropped before they are bound: no refreshes, compares or
+   merges for them on the submitting thread. The picture's own skinning
+   (`CS_PedStandardSkinning*`, `CS_PosOnlyLodSkinning*`, the cloth's) is never
+   matched. It is a `VICTORY_AB` switch in diagnostics builds
+   (`crates/victory-gpu/src/pipeline.rs`, `bvh_input_skipped`).
 
 ## The structures (from dumps of the arenas, `VICTORY_MEMORY_DUMP`)
 
