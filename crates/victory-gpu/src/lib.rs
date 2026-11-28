@@ -62,6 +62,7 @@ mod indirect;
 #[cfg(windows)]
 mod inplace;
 pub mod layout_probe;
+pub mod memtypes;
 #[cfg(windows)]
 mod port;
 #[cfg(windows)]
@@ -148,8 +149,7 @@ pub fn frame_phase() -> u32 {
 pub fn frames_begun() -> u64 {
     frame::current()
 }
-#[cfg(windows)]
-pub use wcback::{title_memory_released, title_memory_reserved};
+pub use memtypes::{title_memory_released, title_memory_reserved};
 #[cfg(windows)]
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]

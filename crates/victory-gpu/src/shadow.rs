@@ -4796,6 +4796,11 @@ impl Shadow {
         if from >= to {
             return 0;
         }
+        // `VICTORY_MEM_TYPES` (off): GPU-only memory, which the title's CPU
+        // does not reach, has nothing new for the card.
+        if crate::memtypes::refresh_skipped(from, to) {
+            return 0;
+        }
         let mut busy = self.busy_in(from, to);
         if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
@@ -4857,6 +4862,7 @@ impl Shadow {
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
                 let copied = self.copy_stale(from, to, now, &written);
                 crate::layout_probe::refreshed(from, copied, true);
+                crate::memtypes::cpu_refreshed(from, to, &written, false);
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -4876,6 +4882,7 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         crate::layout_probe::refreshed(from, to - from, false);
+        crate::memtypes::cpu_refreshed(from, to, &[], true);
         to - from
     }
 
@@ -5268,6 +5275,13 @@ impl Shadow {
     /// Whether shaders were ever declared to write it.
     pub(crate) fn written(&self) -> bool {
         self.written.load(Ordering::Relaxed)
+    }
+
+    /// Shaders write it, and what they write stays in the copy
+    /// (`VICTORY_MEM_TYPES`): nothing is declared, but it counts as
+    /// [`Shadow::written`].
+    pub(crate) fn written_on_card(&self) {
+        self.written.store(true, Ordering::Relaxed);
     }
 
     /// `bytes` were put into title memory at `address`, and the submission
