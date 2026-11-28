@@ -247,6 +247,12 @@ fn virtual_alloc(base: *mut c_void, size: usize, kind: u32, flags: u64, protect:
     if !at.is_null() && asked & 0x400 != 0 {
         victory_gpu::title_memory_write_combined(at as usize, size);
     }
+    // With `VICTORY_MEM_TYPES`: the protection the title asked for,
+    // write-combining and GPU bits included (the host's has none of them),
+    // and whether it is committed now.
+    if !at.is_null() && constrained {
+        victory_gpu::title_memory_reserved(at as usize, size, asked, !placeholder && kind & MEM_COMMIT != 0);
+    }
     // (the game asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
     // makes a placeholder of it all the same.)
@@ -3132,6 +3138,10 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::layout_probe::title_freed(address as usize, size);
         victory_gpu::title_memory_freed(address as usize, size);
+    }
+    // The reservation is gone (`VICTORY_MEM_TYPES`).
+    if kind & MEM_RELEASE != 0 {
+        victory_gpu::title_memory_released(address as usize);
     }
     free(address, size, kind)
 }

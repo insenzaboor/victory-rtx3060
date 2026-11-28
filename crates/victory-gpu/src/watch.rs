@@ -3236,6 +3236,14 @@ pub(crate) fn install() {
                 {
                     EXCEPTION_CONTINUE_EXECUTION
                 }
+                // `VICTORY_MEM_TYPES` (off): the title's CPU read GPU-only
+                // memory after all; from now on it takes the full path.
+                None if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+                    && r.NumberParameters >= 2
+                    && crate::memtypes::cpu_touched(r.ExceptionInformation[1]) =>
+                {
+                    EXCEPTION_CONTINUE_EXECUTION
+                }
                 None => EXCEPTION_CONTINUE_SEARCH,
             };
         }
@@ -3316,6 +3324,8 @@ pub(crate) fn install() {
         match ours {
             Some(exit) => fail(exit),
             None if came_back(at, true) => EXCEPTION_CONTINUE_EXECUTION,
+            // As for reads above, for a write.
+            None if crate::memtypes::cpu_touched(at) => EXCEPTION_CONTINUE_EXECUTION,
             None => EXCEPTION_CONTINUE_SEARCH,
         }
     }
