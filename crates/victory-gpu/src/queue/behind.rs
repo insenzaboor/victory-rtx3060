@@ -757,7 +757,7 @@ impl Work for Job {
                 format!("wait for fence {fence:#x} to reach {value} (it is at {})", crate::fence::completed(fence as This))
             }
             Job::Value(_, wait) => format!("wait for a memory value {wait:?} (met: {})", super::value_met(wait)),
-            Job::Run(_, lists, _) => format!("a submission of {} lists", lists.len()),
+            Job::Run(_, lists, _, _) => format!("a submission of {} lists", lists.len()),
             Job::Lists(_, recordings) => format!(
                 "a submission of {} lists being translated ({} done)",
                 recordings.len(),
