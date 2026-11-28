@@ -3229,6 +3229,11 @@ impl State {
             crate::pipeline::note_drop(self.pipeline as This);
             return;
         }
+        // Only the structure builder, which is off, reads what it writes
+        // (`VICTORY_BVH_INPUT_SKIP`): never bound, nothing refreshed for it.
+        if crate::pipeline::bvh_input_skipped(self.pipeline as This) {
+            return;
+        }
         // The ray-tracing structure builder's stages run all or none.
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -4584,6 +4589,11 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             crate::pipeline::note_drop(self.pipeline as This);
             return false;
+        }
+        // As in `dispatch`; done (nothing to run), so not counted as an
+        // indirect execution dropped.
+        if crate::pipeline::bvh_input_skipped(self.pipeline as This) {
+            return true;
         }
         if crate::pipeline::is_builder(self.pipeline as This) && !crate::pipeline::builder_runs() {
             return false;
