@@ -104,6 +104,9 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// With `crate::pagetile` (`VICTORY_PAGE_TILES=1`): a window whose
+    /// `buffer` is a reserved buffer on page tiles, and its number there.
+    tiled: Option<u64>,
 }
 
 /// What a copy took of title memory, and when ([`Shadow::copied`]).
@@ -1909,7 +1912,8 @@ type Job = Box<dyn FnOnce() + Send>;
 /// Threads kept for [`wide`]: what they are to do, and the word that there
 /// is something.
 struct Workers {
-    jobs: Mutex<std::collections::VecDeque<Job>>,
+    /// Each with the number of the [`wide`] call that gave it.
+    jobs: Mutex<std::collections::VecDeque<(u64, Job)>>,
     more: std::sync::Condvar,
     /// How many jobs there are, for [`spin`].
     there: std::sync::atomic::AtomicUsize,
@@ -1992,6 +1996,67 @@ fn wide_threads() -> usize {
 }
 
 #[cfg(test)]
+mod wide_own_tests {
+    use super::{Job, next_to_help, wide};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn queue(calls: &[u64]) -> std::collections::VecDeque<(u64, Job)> {
+        calls.iter().map(|&n| (n, Box::new(|| {}) as Job)).collect()
+    }
+
+    /// `VICTORY_WIDE_OWN`: a call takes the last job of its own, never
+    /// another's; without it the first of the queue, whoever gave it.
+    #[test]
+    fn a_call_helps_with_its_own_jobs_only_when_asked() {
+        let q = queue(&[4, 7, 4, 9]);
+        assert_eq!(next_to_help(&q, 4, true), Some(2));
+        assert_eq!(next_to_help(&q, 9, true), Some(3));
+        assert_eq!(next_to_help(&q, 5, true), None);
+        assert_eq!(next_to_help(&q, 5, false), Some(0));
+        assert_eq!(next_to_help(&queue(&[]), 4, false), None);
+        assert_eq!(next_to_help(&queue(&[]), 4, true), None);
+    }
+
+    /// Spreads inside spreads, from several threads at once: every job runs
+    /// once, and each call returns after its own (whichever way the switch
+    /// is set).
+    #[test]
+    fn nested_spreads_run_every_job_once() {
+        let ran = Arc::new(AtomicUsize::new(0));
+        let threads: Vec<_> = (0..3)
+            .map(|_| {
+                let ran = ran.clone();
+                std::thread::spawn(move || {
+                    let outer: Vec<Job> = (0..6)
+                        .map(|_| {
+                            let ran = ran.clone();
+                            Box::new(move || {
+                                let inner: Vec<Job> = (0..5)
+                                    .map(|_| {
+                                        let ran = ran.clone();
+                                        Box::new(move || {
+                                            ran.fetch_add(1, Ordering::Relaxed);
+                                        }) as Job
+                                    })
+                                    .collect();
+                                wide(inner);
+                                ran.fetch_add(100, Ordering::Relaxed);
+                            }) as Job
+                        })
+                        .collect();
+                    wide(outer);
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+        assert_eq!(ran.load(Ordering::Relaxed), 3 * 6 * (100 + 5));
+    }
+}
+
+#[cfg(test)]
 mod wide_threads_tests {
     use super::wide_threads;
 
@@ -2030,7 +2095,7 @@ fn workers() -> &'static Workers {
                         spin(|| workers.there.load(Ordering::Acquire) > 0);
                         let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
                         loop {
-                            if let Some(job) = jobs.pop_front() {
+                            if let Some((_, job)) = jobs.pop_front() {
                                 workers.there.fetch_sub(1, Ordering::AcqRel);
                                 break job;
                             }
@@ -2046,6 +2111,42 @@ fn workers() -> &'static Workers {
     workers
 }
 
+/// Whether the thread that spreads work over the kept threads ([`wide`])
+/// helps with its own jobs only while it waits, not with whatever is first in
+/// the queue (`VICTORY_WIDE_OWN=1`; off by default; `VICTORY_AB` may flip it).
+///
+/// Without it a refresh that spreads its pieces, run on the submitting thread
+/// inside another spread, takes the next job of the queue while its own are
+/// done by the kept threads: often another copy's whole refresh, which may
+/// spread again. The call cannot return before that is done, and the
+/// submitting thread works through copies one after the other while the kept
+/// threads stand idle (run q15's timeline: 39 ms of the submitting thread's
+/// copy refreshes ran nested in another refresh's spread, and in a quarter of
+/// its time in spreads no kept thread was busy). With it each call takes only
+/// what it gave, so it returns once its own jobs are done, and what others
+/// gave is the kept threads' to take, as it always was.
+///
+/// Every job still runs once and every call still waits for all of its own,
+/// so nothing it does changes, only which thread does it. It cannot hang
+/// where the other way would not: a call can always run every job of its own
+/// that nobody took, and a job somebody took is being run by a thread that
+/// waits for nothing but its own jobs in turn.
+fn wide_own() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_WIDE_OWN") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_OWN").is_some_and(|v| v == "1"))
+}
+
+/// Of the queue of [`wide`]: where the next job a call numbered `call` takes
+/// while it waits is. `own` ([`wide_own`]): the last of its own (they were
+/// put in last, so it is found at once mostly), else the first of all.
+fn next_to_help(queue: &std::collections::VecDeque<(u64, Job)>, call: u64, own: bool) -> Option<usize> {
+    if own { queue.iter().rposition(|(n, _)| *n == call) } else { (!queue.is_empty()).then_some(0) }
+}
+
 /// Runs `jobs` on the kept threads and on this one, and returns when all
 /// of them are done. The jobs copy and compare memory; they do not panic.
 fn wide(jobs: Vec<Job>) {
@@ -2055,6 +2156,10 @@ fn wide(jobs: Vec<Job>) {
         }
         return;
     }
+    static CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let call = CALLS.fetch_add(1, Ordering::Relaxed);
+    // (Read once for the call: `VICTORY_AB` may flip it meanwhile.)
+    let own = wide_own();
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
     let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
@@ -2063,21 +2168,27 @@ fn wide(jobs: Vec<Job>) {
         for job in jobs {
             let left = left.clone();
             workers.there.fetch_add(1, Ordering::AcqRel);
-            queue.push_back(Box::new(move || {
-                job();
-                let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                *n -= 1;
-                if *n == 0 {
-                    left.1.notify_all();
-                }
-            }));
+            queue.push_back((
+                call,
+                Box::new(move || {
+                    job();
+                    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
+                    *n -= 1;
+                    if *n == 0 {
+                        left.1.notify_all();
+                    }
+                }),
+            ));
         }
     }
     workers.more.notify_all();
     loop {
-        let job = workers.jobs.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        let job = {
+            let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            next_to_help(&queue, call, own).and_then(|at| queue.remove(at))
+        };
         match job {
-            Some(job) => {
+            Some((_, job)) => {
                 workers.there.fetch_sub(1, Ordering::AcqRel);
                 job()
             }
@@ -3146,6 +3257,10 @@ impl Drop for Shadow {
             crate::inplace::gone(self.window, self.len);
             return;
         }
+        // Its page tiles go back (nothing reads through the window any more).
+        if let Some(id) = self.tiled {
+            crate::pagetile::dropped(id);
+        }
         LIVE[0].fetch_sub(1, Ordering::Relaxed);
         LIVE[1].fetch_sub(self.len, Ordering::Relaxed);
         crate::layout_probe::shadow_gone(self.start, self.len);
@@ -3158,7 +3273,10 @@ impl Drop for Shadow {
         }
         if let Some(card) = &mut self.card {
             if window {
-                WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                // (A window on page tiles is not counted there.)
+                if self.tiled.is_none() {
+                    WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
+                }
             } else {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
             }
@@ -3825,6 +3943,11 @@ impl Shadow {
         self.place.is_some()
     }
 
+    /// Of a window on page tiles (`crate::pagetile`): its number there.
+    pub(crate) fn tiled(&self) -> Option<u64> {
+        self.tiled
+    }
+
     /// Whether what shaders read of it is the title's own memory, with
     /// nothing to refresh: in place (`crate::inplace`), never declared
     /// written by shaders, and `VICTORY_UMA_DIRECT=1` (after
@@ -3909,6 +4032,7 @@ impl Shadow {
             changes_only: Default::default(),
             mapped: false,
             place: None,
+            tiled: None,
         }
     }
 
@@ -4688,6 +4812,11 @@ impl Shadow {
         if from >= to {
             return 0;
         }
+        // `VICTORY_MEM_TYPES` (off): GPU-only memory, which the title's CPU
+        // does not reach, has nothing new for the card.
+        if crate::memtypes::refresh_skipped(from, to) {
+            return 0;
+        }
         let mut busy = self.busy_in(from, to);
         if !busy.is_empty() {
             // Around ranges shaders are writing: the gaps, each as below
@@ -4749,6 +4878,7 @@ impl Shadow {
                 self.watched.store(if guarded { GUARDED } else { 1 }, Ordering::Relaxed);
                 let copied = self.copy_stale(from, to, now, &written);
                 crate::layout_probe::refreshed(from, copied, true);
+                crate::memtypes::cpu_refreshed(from, to, &written, false);
                 self.refresh_check(from, to);
                 #[cfg(feature = "diagnostics")]
                 {
@@ -4768,6 +4898,7 @@ impl Shadow {
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         crate::layout_probe::refreshed(from, to - from, false);
+        crate::memtypes::cpu_refreshed(from, to, &[], true);
         to - from
     }
 
@@ -5162,6 +5293,13 @@ impl Shadow {
         self.written.load(Ordering::Relaxed)
     }
 
+    /// Shaders write it, and what they write stays in the copy
+    /// (`VICTORY_MEM_TYPES`): nothing is declared, but it counts as
+    /// [`Shadow::written`].
+    pub(crate) fn written_on_card(&self) {
+        self.written.store(true, Ordering::Relaxed);
+    }
+
     /// `bytes` were put into title memory at `address`, and the submission
     /// being prepared copies the same to the copy at that copy's place in its
     /// list: the reference (the CPU's side of a copy in the card's memory, the
@@ -5251,6 +5389,11 @@ impl Shadow {
         let card = self.card.as_ref()?;
         if card.side.get().is_some() {
             return None;
+        }
+        // A window on page tiles leaves the shared tiles before shaders write
+        // it: what they write is its own (`crate::pagetile::privatize`).
+        if let Some(id) = self.tiled {
+            crate::pagetile::privatize(id);
         }
         let Some((buffer, data)) = make(card.size) else {
             static SAID: std::sync::Once = std::sync::Once::new();
@@ -6796,6 +6939,20 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, seen: Option<&mut
     // that made the same window meanwhile wins; this one is dropped.
     drop(map);
     let made = || -> Option<Arc<Shadow>> {
+        // `VICTORY_PAGE_TILES=1`: a window over the title's physical pages is
+        // a reserved buffer on one tile of the card's memory per page, a copy
+        // in the card's memory without a CPU side (`crate::pagetile`).
+        if let Some((buffer, id)) = crate::pagetile::window(start as usize, len as usize) {
+            crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} on page tiles"));
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+            let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+            shadow.window = true;
+            shadow.card = Some(Card::new(None, len));
+            shadow.tiled = Some(id);
+            no_side_note(true, len, len, true);
+            return Some(Arc::new(shadow));
+        }
         // One buffer in the card's memory, filled by the CPU through the bus.
         if let Some((buffer, data)) = window_mapped_for(len) {
             crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} mapped on the card"));
@@ -6854,6 +7011,12 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool, seen: Option<&mut
     }
     if shadow.card.is_some() {
         carded(&shadow);
+    }
+    // On page tiles: all of it goes up with the next submission, sent by the
+    // tiles' hashes (nothing of a page whose tile holds it already).
+    if let Some(id) = shadow.tiled {
+        crate::pagetile::attach(id, &shadow);
+        shadow.resend(0, len as usize);
     }
     note(&shadow);
     windows_changed();

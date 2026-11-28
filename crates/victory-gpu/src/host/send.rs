@@ -221,6 +221,19 @@ pub(super) struct Own {
 /// Runs whose pairs are one piece of work.
 const RUNS_AT_A_TIME: usize = 4096;
 
+/// The ranges copy `i` of `dirty` sends: as noted, or as a window on page
+/// tiles cut them ([`take`]).
+fn ranges_at<'a>(
+    dirty: &'a [(std::sync::Arc<Shadow>, Vec<(usize, usize)>)],
+    tiled: &'a [Option<crate::pagetile::Filtered>],
+    i: usize,
+) -> &'a [(usize, usize)] {
+    match &tiled[i] {
+        Some(filtered) => &filtered.ranges,
+        None => &dirty[i].1,
+    }
+}
+
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
     let began = std::time::Instant::now();
@@ -228,9 +241,21 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
+    // Windows on page tiles (`VICTORY_PAGE_TILES`): their sends are read
+    // from the pages themselves and cut to the chunks the tiles do not hold
+    // yet (`crate::pagetile::filter`), and go from those bytes as read.
+    let tiled: Vec<Option<crate::pagetile::Filtered>> = dirty
+        .iter()
+        .map(|(shadow, ranges)| match (shadow.tiled(), shadow.card_source()) {
+            (Some(id), CardSource::Title(..)) if !ranges.is_empty() => crate::pagetile::filter(id, ranges),
+            _ => None,
+        })
+        .collect();
+    let ranges_of = |i: usize| ranges_at(dirty, &tiled, i);
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
-    for (_, ranges) in dirty {
+    for i in 0..dirty.len() {
+        let ranges = ranges_of(i);
         let mut runs = Vec::new();
         for &(a, b) in ranges.iter().filter(|r| !short(r)) {
             runs.push((a, at, b - a));
@@ -249,8 +274,12 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     // from title memory (its start and length, the offset, bytes, where to).
     let mut reads: Vec<(usize, usize, usize, usize, usize)> = Vec::new();
     let mut work: Vec<(CardSource, &[(usize, usize)], usize)> = Vec::new();
-    for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
-        let source = shadow.card_source();
+    for (i, ((shadow, _), copy)) in dirty.iter().zip(&copies).enumerate() {
+        let ranges = ranges_of(i);
+        let source = match &tiled[i] {
+            Some(filtered) => CardSource::Side(filtered.base()),
+            None => shadow.card_source(),
+        };
         match source {
             CardSource::Side(from) => moves.extend(copy.runs.iter().map(|&(a, to, n)| (from + a, memory.data + to as usize, n))),
             CardSource::Title(start, len) => {

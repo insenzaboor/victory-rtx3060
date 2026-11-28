@@ -262,9 +262,10 @@ fn virtual_alloc(
         LOW_RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).push((at as usize, size));
     }
     if !at.is_null() && constrained {
-        // With `VICTORY_SKIP_WC_BACK`: the protection the title asked for,
-        // write-combining included (the host's has none of it).
-        victory_gpu::title_memory_reserved(at as usize, size, asked);
+        // With `VICTORY_SKIP_WC_BACK` or `VICTORY_MEM_TYPES`: the protection
+        // the title asked for, write-combining and GPU bits included (the
+        // host's has none of them), and whether it is committed now.
+        victory_gpu::title_memory_reserved(at as usize, size, asked, !placeholder && kind & MEM_COMMIT != 0);
     }
     note_protection(asked, kind, flags, at as usize, size);
     at

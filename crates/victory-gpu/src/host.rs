@@ -589,6 +589,8 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
+    // What windows on page tiles did (`VICTORY_PAGE_TILES`).
+    crate::pagetile::tick();
     static ON: OnceLock<bool> = OnceLock::new();
     if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
         return;
@@ -5083,6 +5085,9 @@ impl Host {
             }
             None => 0,
         };
+        // Windows on page tiles (`VICTORY_PAGE_TILES`) follow the pages the
+        // title mapped anew, ahead of this submission's sends and lists.
+        crate::pagetile::before_sends(&self.queue);
         let gathering = crate::timeline::span("copies in the card's memory: what changed");
         let mut dirty = crate::shadow::card_dirty(sent_as);
         gathering.end();
@@ -8740,6 +8745,18 @@ fn split_line(frames: f64) {
         e[0],
         e[1] / 1e3,
     );
+    let pieces = FRONT_PIECES.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
+    if pieces[0] + pieces[3] > 0.0 {
+        tracing::info!(
+            "refreshes in front gathered beside, per frame: {:.1} in pieces of at most {} steps (VICTORY_FRONT_PIECES), {:.1} pieces, {:.2} ms; {:.1} a list a job, {:.2} ms",
+            pieces[0],
+            front_piece(),
+            pieces[1],
+            pieces[2] / 1e6,
+            pieces[3],
+            pieces[4] / 1e6,
+        );
+    }
     let first = HEAP_SYNC_FIRST.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
     if first.iter().sum::<f64>() > 0.0 {
         tracing::info!(
@@ -9034,6 +9051,59 @@ fn merge_runs(runs: &mut Vec<(usize, usize)>) {
 /// each list's part beside the submitting thread (renderer port #6).
 const WIDE_PLAN_STEPS: usize = 4096;
 
+/// The most steps of one piece that [`Batch::refresh_front`] folds on a
+/// thread of its own (`VICTORY_FRONT_PIECES=1`: 1024; `=<n>`: n, 64 at least;
+/// off by default, 0; `VICTORY_AB` may flip it, at the size given or 1024).
+///
+/// Renderer port #6 folds each list on a thread of its own, but one list of
+/// the frame's first submission holds most of the frame's steps: in run q15's
+/// timeline one gathering stood 25 ms on the submitting thread with the kept
+/// threads idle (0.9 ms of their work beside it), the card idle behind it.
+/// Pieces of one list fold and join as lists of one part do ([`front_pieces`],
+/// `front_tests`), so the spans and runs refreshed are the same.
+fn front_piece() -> usize {
+    static SIZE: OnceLock<usize> = OnceLock::new();
+    let size = *SIZE.get_or_init(|| match std::env::var("VICTORY_FRONT_PIECES").ok().map(|v| v.trim().parse::<usize>()) {
+        Some(Ok(0)) | None => 0,
+        Some(Ok(1)) | Some(Err(_)) => 1024,
+        Some(Ok(n)) => n.max(64),
+    });
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_FRONT_PIECES") {
+        return if !on { 0 } else if size == 0 { 1024 } else { size };
+    }
+    size
+}
+
+/// Since the last frame-rate line, of [`Batch::refresh_front`]'s gatherings
+/// made beside: in pieces ([`front_piece`]) how many, their pieces, their
+/// nanoseconds; a list a job (renderer port #6 alone) how many, their
+/// nanoseconds.
+static FRONT_PIECES: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// The lists of `lens` steps cut in pieces of at most `most` (each list one
+/// piece at least, an empty one too): (list, from, to) in order, and `parts`
+/// (the lists at which a part begins) as the pieces at which it does.
+fn front_pieces(lens: &[usize], parts: &[usize], most: usize) -> (Vec<(usize, usize, usize)>, Vec<usize>) {
+    let most = most.max(1);
+    let mut pieces = Vec::with_capacity(lens.len());
+    let mut firsts = Vec::with_capacity(lens.len());
+    for (n, &len) in lens.iter().enumerate() {
+        firsts.push(pieces.len());
+        let mut from = 0;
+        loop {
+            let to = (from + most).min(len);
+            pieces.push((n, from, to));
+            from = to;
+            if from >= len {
+                break;
+            }
+        }
+    }
+    let parts = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+    (pieces, parts)
+}
+
 /// One list's part of [`front_spans`] (renderer port #6, [`list_front`]).
 #[derive(Default)]
 struct ListFront {
@@ -9229,7 +9299,79 @@ fn join_fronts(fronts: &[ListFront], parts: &[usize]) -> Vec<(std::sync::Arc<cra
 
 #[cfg(test)]
 mod front_tests {
-    use super::{Touch, fold_runs, fold_touches, front_runs, front_spans, join_keys, join_runs};
+    use super::{Touch, fold_runs, fold_touches, front_pieces, front_runs, front_spans, join_keys, join_runs};
+
+    /// `VICTORY_FRONT_PIECES`: lists cut in pieces of any size, each piece
+    /// folded on its own and the pieces joined with the parts moved to their
+    /// first pieces, give what the whole submission's touches give, spans and
+    /// runs alike, in the same order.
+    #[test]
+    fn pieces_of_lists_folded_apart_and_joined_give_the_submissions_spans() {
+        #[derive(Clone, Copy)]
+        enum T {
+            R(usize, usize, usize),
+            W(usize),
+        }
+        let touch = |t: T| match t {
+            T::R(k, f, e) => Touch::Refresh(k, f, e),
+            T::W(k) => Touch::Write(k),
+        };
+        let mut seed = 0x2545_f491_u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let page = crate::watch::PAGE;
+        for _ in 0..3000 {
+            let lists = 1 + next(6);
+            let copies = 1 + next(5);
+            let mut parts = Vec::new();
+            let mut steps: Vec<Vec<T>> = Vec::new();
+            for n in 0..lists {
+                if n > 0 && next(3) == 0 {
+                    parts.push(n);
+                }
+                let list: Vec<T> = (0..next(20))
+                    .map(|_| {
+                        let key = 0x1000 * (1 + next(copies));
+                        if next(5) == 0 {
+                            T::W(key)
+                        } else {
+                            let from = next(8) * page + next(page);
+                            T::R(key, from, from + 1 + next(page / 2))
+                        }
+                    })
+                    .collect();
+                steps.push(list);
+            }
+            let whole = || {
+                let mut all = Vec::new();
+                for (n, list) in steps.iter().enumerate() {
+                    if parts.contains(&n) {
+                        all.push(Touch::Part);
+                    }
+                    all.extend(list.iter().map(|&t| touch(t)));
+                }
+                all
+            };
+            let lens: Vec<usize> = steps.iter().map(Vec::len).collect();
+            let most = 1 + next(6);
+            let (pieces, piece_parts) = front_pieces(&lens, &parts, most);
+            assert!(pieces.iter().all(|&(n, from, to)| from <= to && to <= lens[n] && to - from <= most));
+            for (n, &len) in lens.iter().enumerate() {
+                let covered: usize = pieces.iter().filter(|p| p.0 == n).map(|p| p.2 - p.1).sum();
+                assert_eq!(covered, len);
+            }
+            let spans: Vec<_> = pieces.iter().map(|&(n, f, e)| fold_touches(steps[n][f..e].iter().map(|&t| touch(t)))).collect();
+            assert_eq!(join_keys(spans.iter().map(|s| s.as_slice()), &piece_parts), front_spans(whole().into_iter()), "parts {parts:?}");
+            let runs: Vec<_> = pieces.iter().map(|&(n, f, e)| fold_runs(steps[n][f..e].iter().map(|&t| touch(t)))).collect();
+            assert_eq!(join_runs(runs.iter().map(|r| r.as_slice()), &piece_parts), front_runs(whole().into_iter()), "parts {parts:?}");
+        }
+        // Empty lists are a piece each, and the parts follow the lists.
+        let (pieces, parts) = front_pieces(&[0, 5, 0, 2], &[1, 3], 2);
+        assert_eq!(pieces, [(0, 0, 0), (1, 0, 2), (1, 2, 4), (1, 4, 5), (2, 0, 0), (3, 0, 2)]);
+        assert_eq!(parts, [1, 5]);
+    }
 
     /// `VICTORY_REFRESH_PAGES` (DissolveDZ 77d3f507): ranges apart from one
     /// another stay apart, those in one write-watch page are joined, and what
@@ -9599,13 +9741,63 @@ impl Batch {
         // joined here in order (`list_front`, `join_fronts`): one submission
         // a frame has most of the frame's steps, 3-6 ms of this alone (run
         // guard-4).
-        let steps: usize = runs.iter().map(|list| list.deferred().copies.len()).sum();
+        let lens: Vec<usize> = runs.iter().map(|list| list.deferred().copies.len()).collect();
+        let steps: usize = lens.iter().sum();
+        // (Read once for the submission: `VICTORY_AB` may flip it between.)
+        let piece = front_piece();
+        if crate::watch::port_guard_plan() && piece > 0 && steps >= WIDE_PLAN_STEPS {
+            // `VICTORY_FRONT_PIECES`: the lists' steps in pieces of at most
+            // `piece`, each folded on its own, the pieces joined as lists of
+            // one part are ([`front_pieces`]).
+            let gathering = std::time::Instant::now();
+            let (pieces, piece_parts) = front_pieces(&lens, parts, piece);
+            // Each list's steps held for the gathering (they are behind the
+            // list's lock, and the pieces of one list are read at once): the
+            // lists are this submission's, which nobody else touches now.
+            let held: Vec<std::sync::MutexGuard<'_, Deferred>> = runs.iter().map(|list| list.deferred()).collect();
+            #[derive(Clone, Copy)]
+            struct Steps(*const (*const Step, usize), usize);
+            // SAFETY: the steps are held above until every job is done (the
+            // call waits for them), and the jobs only read them.
+            unsafe impl Send for Steps {}
+            unsafe impl Sync for Steps {}
+            let slices: Vec<(*const Step, usize)> = held.iter().map(|d| (d.copies.as_ptr(), d.copies.len())).collect();
+            let at = Steps(slices.as_ptr(), slices.len());
+            let count = pieces.len();
+            let fronts: std::sync::Arc<Vec<std::sync::Mutex<Option<ListFront>>>> =
+                std::sync::Arc::new((0..count).map(|_| std::sync::Mutex::new(None)).collect());
+            let out = fronts.clone();
+            let textures = wide_textures();
+            crate::shadow::wide_each(count, move |i| {
+                let at = at;
+                let (n, from, to) = pieces[i];
+                debug_assert!(n < at.1);
+                // SAFETY: as above; `from..to` lies in the list's steps.
+                let steps = unsafe {
+                    let (first, len) = *at.0.add(n);
+                    debug_assert!(from <= to && to <= len);
+                    std::slice::from_raw_parts(first.add(from), to - from)
+                };
+                let front = list_front(steps, textures, pages);
+                *out[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(front);
+            });
+            drop(slices);
+            drop(held);
+            FRONT_PIECES[0].fetch_add(1, Ordering::Relaxed);
+            FRONT_PIECES[1].fetch_add(count as u64, Ordering::Relaxed);
+            FRONT_PIECES[2].fetch_add(gathering.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            planning.next("refreshes in front: the spans");
+            let fronts: Vec<ListFront> = fronts.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default()).collect();
+            self.front_joined(fronts, &piece_parts, due, pages, planning);
+            return;
+        }
         if crate::watch::port_guard_plan() && runs.len() >= 2 && steps >= WIDE_PLAN_STEPS {
             #[derive(Clone, Copy)]
             struct Lists(*const *const HostList, usize);
             // SAFETY: the lists outlive the call, which waits for every job.
             unsafe impl Send for Lists {}
             unsafe impl Sync for Lists {}
+            let gathering = std::time::Instant::now();
             let lists: Vec<*const HostList> = runs.iter().map(|&list| std::ptr::from_ref(list)).collect();
             let at = Lists(lists.as_ptr(), lists.len());
             let fronts: std::sync::Arc<Vec<std::sync::Mutex<Option<ListFront>>>> =
@@ -9621,31 +9813,11 @@ impl Batch {
                 *out[n].lock().unwrap_or_else(|e| e.into_inner()) = Some(front);
             });
             drop(lists);
+            FRONT_PIECES[3].fetch_add(1, Ordering::Relaxed);
+            FRONT_PIECES[4].fetch_add(gathering.elapsed().as_nanos() as u64, Ordering::Relaxed);
             planning.next("refreshes in front: the spans");
             let fronts: Vec<ListFront> = fronts.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default()).collect();
-            for front in &fronts {
-                for staging in &front.textures {
-                    if self.texture_due(staging) {
-                        due.push(staging.clone());
-                    }
-                }
-            }
-            if pages {
-                let mut shadows: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
-                for front in &fronts {
-                    for (key, shadow) in &front.shadows {
-                        shadows.entry(*key).or_insert_with(|| shadow.clone());
-                    }
-                }
-                let groups = join_runs(fronts.iter().map(|f| f.runs.as_slice()), parts)
-                    .into_iter()
-                    .filter_map(|(key, runs)| Some((shadows.remove(&key)?, runs)))
-                    .collect();
-                self.refresh_runs(groups, due, planning);
-                return;
-            }
-            let spans = join_fronts(&fronts, parts);
-            self.refresh_spans(spans, due, planning);
+            self.front_joined(fronts, parts, due, pages, planning);
             return;
         }
         let mut copies: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
@@ -9688,6 +9860,43 @@ impl Batch {
             .into_iter()
             .filter_map(|(key, from, to)| Some((copies.remove(&key)?, from, to)))
             .collect();
+        self.refresh_spans(spans, due, planning);
+    }
+
+    /// Of [`Batch::refresh_front`] made beside: the folds of the lists (or of
+    /// their pieces, `VICTORY_FRONT_PIECES`) joined in order, a new part of the
+    /// submission beginning at each of `parts` (indices of `fronts`), and
+    /// refreshed with the textures `due`.
+    fn front_joined(
+        &mut self,
+        fronts: Vec<ListFront>,
+        parts: &[usize],
+        mut due: Vec<std::sync::Arc<crate::texture::Staging>>,
+        pages: bool,
+        planning: crate::timeline::Span,
+    ) {
+        for front in &fronts {
+            for staging in &front.textures {
+                if self.texture_due(staging) {
+                    due.push(staging.clone());
+                }
+            }
+        }
+        if pages {
+            let mut shadows: ByCopy<std::sync::Arc<crate::shadow::Shadow>> = ByCopy::default();
+            for front in &fronts {
+                for (key, shadow) in &front.shadows {
+                    shadows.entry(*key).or_insert_with(|| shadow.clone());
+                }
+            }
+            let groups = join_runs(fronts.iter().map(|f| f.runs.as_slice()), parts)
+                .into_iter()
+                .filter_map(|(key, runs)| Some((shadows.remove(&key)?, runs)))
+                .collect();
+            self.refresh_runs(groups, due, planning);
+            return;
+        }
+        let spans = join_fronts(&fronts, parts);
         self.refresh_spans(spans, due, planning);
     }
 

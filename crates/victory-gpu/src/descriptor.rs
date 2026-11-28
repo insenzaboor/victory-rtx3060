@@ -1152,6 +1152,10 @@ struct Views {
     /// The shapes of views of placed memory, and where each is.
     shapes: Vec<Shape>,
     shape_index: std::collections::BTreeMap<Shape, u32>,
+    /// Entries of views no resource releases (constant buffer views and
+    /// views of placed memory that did not fit a record), oldest first, with
+    /// the generation each was made at; only with [`ownerless_cap`] set.
+    ownerless: std::collections::VecDeque<(u32, u32)>,
 }
 
 /// Read far more often than written: every slot a draw reads through a
@@ -1165,7 +1169,28 @@ static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     free: Vec::new(),
     shapes: Vec::new(),
     shape_index: std::collections::BTreeMap::new(),
+    ownerless: std::collections::VecDeque::new(),
 });
+
+/// How many table entries of views without a resource are kept
+/// (`VICTORY_OWNERLESS_VIEWS=<n>`; unset or 0: all, for the run, as before).
+/// Nothing releases such an entry, and a title copies descriptors as bytes,
+/// so nothing says when the last one naming it is gone. They are few while
+/// views of placed memory fit a record ([`Views`]); once the shapes are full
+/// (4,194,304), every placed view the title writes is one, some 15,000 a
+/// second: 16.7 GB after 70 minutes of play on Series S in VIctory-NVIDIA
+/// (89fd936, which keeps 1,048,576 by default). Past `n` the oldest is freed
+/// under a new generation, so a descriptor still naming it reads as stale
+/// (no view), as one naming a released resource's view does: a draw that
+/// still reads such a descriptor then sees no view, which is why it is not
+/// on by default.
+fn ownerless_cap() -> usize {
+    static CAP: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("VICTORY_OWNERLESS_VIEWS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    })
+}
+
 pub(crate) const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
@@ -1294,6 +1319,41 @@ impl Views {
     /// The record words of `view` as a table entry: its entry (a new or a
     /// freed one if the view is not there yet) and that entry's generation.
     fn entry(&mut self, view: View) -> [u32; 2] {
+        self.entry_kept(view, ownerless_cap())
+    }
+
+    /// [`Views::entry`], keeping at most `cap` entries of views without a
+    /// resource (0: all).
+    fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
+        let ownerless = cap != 0 && matches!(view, View::Constant(..) | View::Placed(..));
+        let fresh = ownerless && !self.index.contains_key(&view);
+        let words = self.entry_made(view);
+        if fresh {
+            self.ownerless.push_back((words[0], words[1]));
+            while self.ownerless.len() > cap {
+                let Some((i, generation)) = self.ownerless.pop_front() else { break };
+                self.free_ownerless(i, generation);
+            }
+        }
+        words
+    }
+
+    /// Frees entry `i` if it still holds the view it had at `generation` (it
+    /// may have been freed and made again for another view since), as
+    /// [`forget`] frees a released resource's.
+    fn free_ownerless(&mut self, i: u32, generation: u32) {
+        let Some((view, current)) = self.list.get(i as usize).cloned() else {
+            return;
+        };
+        if current != generation || self.index.get(&view) != Some(&i) {
+            return;
+        }
+        self.index.remove(&view);
+        self.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        self.free.push(i);
+    }
+
+    fn entry_made(&mut self, view: View) -> [u32; 2] {
         let i = match self.index.get(&view) {
             Some(&i) => i,
             None => {
@@ -1388,7 +1448,8 @@ pub(crate) fn views_kept() -> [u64; 8] {
         views.list.capacity() as u64 * each
             + views.index.len() as u64 * each * 3 / 2
             + views.shapes.capacity() as u64 * shape
-            + views.shape_index.len() as u64 * shape * 3 / 2,
+            + views.shape_index.len() as u64 * shape * 3 / 2
+            + views.ownerless.capacity() as u64 * 8,
         constants,
         placed,
         views.shapes.len() as u64,
@@ -1692,7 +1753,10 @@ fn clear_placed(unordered: bool, resource: &mut [u32; 14], desc: &mut [u32; 16])
     resource[1] = 0;
     resource[13] = 0;
     // Where the union starts, and the words of the dimension's member
-    // (unknown dimensions keep all of them).
+    // (unknown dimensions keep all of them). A multisampled 2D view (6)
+    // has none: its member is one word D3D12 names
+    // `UnusedField_NothingToDefine`, which the title leaves as its stack
+    // held it, a new shape for each such view.
     let (start, used) = if unordered {
         (2, match desc[1] {
             1 => 7,
@@ -1700,7 +1764,7 @@ fn clear_placed(unordered: bool, resource: &mut [u32; 14], desc: &mut [u32; 16])
             3 => 3,
             4 => 2,
             5 => 4,
-            6 => 1,
+            6 => 0,
             7 => 2,
             8 => 3,
             _ => 8,
@@ -1713,7 +1777,7 @@ fn clear_placed(unordered: bool, resource: &mut [u32; 14], desc: &mut [u32; 16])
             3 => 5,
             4 => 4,
             5 => 6,
-            6 => 1,
+            6 => 0,
             7 => 2,
             8 => 3,
             9 => 3,
@@ -2208,6 +2272,89 @@ mod tests {
         clear_placed(false, &mut r, &mut d);
         fold_placed(false, &mut r, &mut d);
         assert_eq!((d[4], d[5], d[10], d[11], r[4]), (0, 0, 0x7770_000c, 0xd, 17 * 4));
+    }
+
+    /// A multisampled 2D view's member of the union is a word no view reads
+    /// (`UnusedField_NothingToDefine`): views alike but for it are one shape,
+    /// of either kind; a multisampled array's two words are kept.
+    #[test]
+    fn multisampled_views_ignore_their_unused_word() {
+        for (unordered, start) in [(false, 4usize), (true, 2)] {
+            let resource = [3, 0, 0, 0, 0x400, 0, 0x300, 0x10001, 0x1c, 4, 0, 0, 0x4, 0];
+            let desc = |junk: u32| -> [u32; 16] {
+                let mut d = [0u32; 16];
+                (d[0], d[1], d[start]) = (0x1c, 6, junk);
+                (d[10], d[11], d[12]) = (0x4000_0000, 0x2, 0x9);
+                d
+            };
+            let mut shapes: Vec<([u32; 14], [u32; 16])> = (0..64u32)
+                .map(|n| {
+                    let (mut r, mut d) = (resource, desc(n.wrapping_mul(0x9e37_79b9)));
+                    clear_placed(unordered, &mut r, &mut d);
+                    (r, d)
+                })
+                .collect();
+            shapes.dedup();
+            assert_eq!(shapes.len(), 1, "one shape (unordered: {unordered})");
+            assert_eq!(&shapes[0].1[10..13], &[0x4000_0000, 0x2, 0x9], "address and console words kept");
+            // The array (7) reads its first slice and count.
+            let mut d = desc(5);
+            (d[1], d[start + 1]) = (7, 3);
+            let mut r = resource;
+            clear_placed(unordered, &mut r, &mut d);
+            assert_eq!((d[start], d[start + 1]), (5, 3));
+        }
+    }
+
+    /// `VICTORY_OWNERLESS_VIEWS`: entries of views no resource releases stay
+    /// under their cap: the oldest go stale, the newest still name their
+    /// views, freed entries are reused rather than added, views of resources
+    /// are never dropped, and 0 keeps them all.
+    #[test]
+    fn ownerless_entries_are_capped() {
+        let mut views = Views {
+            list: Vec::new(),
+            index: std::collections::BTreeMap::new(),
+            by_resource: std::collections::BTreeMap::new(),
+            free: Vec::new(),
+            shapes: Vec::new(),
+            shape_index: std::collections::BTreeMap::new(),
+            ownerless: std::collections::VecDeque::new(),
+        };
+        let placed = |n: u32| View::Placed(false, [n; 14], [n; 16]);
+        let named = |views: &Views, words: [u32; 2], view: &View| {
+            views.list.get(words[0] as usize).is_some_and(|(v, g)| *g == words[1] && v == view)
+        };
+        let words: Vec<[u32; 2]> = (0..10).map(|n| views.entry_kept(placed(n), 4)).collect();
+        assert_eq!(views.index.len(), 4, "four kept");
+        assert!(views.list.len() <= 5, "entries reused, not added: {}", views.list.len());
+        for n in 0..6 {
+            assert!(!named(&views, words[n], &placed(n as u32)), "entry {n} stale");
+        }
+        for n in 6..10 {
+            assert!(named(&views, words[n], &placed(n as u32)), "entry {n} kept");
+        }
+        // The same view written again keeps its words.
+        assert_eq!(views.entry_kept(placed(9), 4), words[9]);
+        // Constant buffer views that did not fit a record are capped too.
+        let constant = views.entry_kept(View::Constant(0x10, 0x4001), 4);
+        assert!(named(&views, constant, &View::Constant(0x10, 0x4001)));
+        assert!(!named(&views, words[6], &placed(6)), "the oldest went");
+        // A view of a resource is freed with the resource only.
+        let shader = View::Shader(0x1234, None);
+        let kept = views.entry_kept(shader.clone(), 4);
+        for n in 10..40 {
+            views.entry_kept(placed(n), 4);
+        }
+        assert!(named(&views, kept, &shader));
+        assert!(views.list.len() <= 6, "{}", views.list.len());
+        assert_eq!(views.ownerless.len(), 4);
+        // 0 keeps them all, and queues nothing.
+        for n in 40..60 {
+            views.entry_kept(placed(n), 0);
+        }
+        assert_eq!(views.index.len(), 1 + 4 + 20);
+        assert_eq!(views.ownerless.len(), 4);
     }
 
     /// The leak of run 65: a title that writes constant buffer views and
