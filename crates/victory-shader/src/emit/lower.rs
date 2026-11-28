@@ -1758,7 +1758,13 @@ impl<'a> Lower<'a> {
                     || reads_mask_as_data(x.st, i)
             }) || lane_constant_masks(x.st)
                 // (a branch the wave takes together asks the wave)
-                || !x.st.wide.is_empty();
+                || !x.st.wide.is_empty()
+                // LDS shared within a console wave of a group of several (one console wave's
+                // is taken below), with `VICTORY_LDS_IN_WAVE=1` (`loose_lds::lds_in_wave`)
+                || super::loose_lds::lds_in_wave()
+                    && s.lds_dwords > 0
+                    && cs.threads.iter().product::<u32>() > if x.native.wave64 { 64 } else { 32 }
+                    && super::loose_lds::lds_unbarriered(p);
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
