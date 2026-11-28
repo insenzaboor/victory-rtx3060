@@ -1325,6 +1325,59 @@
       "switch": "VICTORY_REFLECT_SCREEN=1",
       "commit": "1e1ec5cd",
       "issue": 101
+    },
+    {
+      "id": "placed-ms-word",
+      "title": "Multisampled placed views clear their unused word (leak fix)",
+      "category": "memory",
+      "status": "default-untested",
+      "source": "ours (leak hunt)",
+      "commit": "41a66b1ac",
+      "effect": "Placed-view shapes grew 55-100k/min before the padding fixes",
+      "issue": 102
+    },
+    {
+      "id": "ownerless-views",
+      "title": "Cap on view-table entries no resource releases",
+      "category": "memory",
+      "status": "ready",
+      "source": "ours, after 89fd936",
+      "commit": "3401b0488",
+      "switch": "VICTORY_OWNERLESS_VIEWS=<n>",
+      "issue": 103
+    },
+    {
+      "id": "gpu-feed",
+      "title": "Lane-thread cuts: own jobs only, planning in pieces, one more frame ahead",
+      "category": "performance",
+      "status": "ready",
+      "source": "ours (docs/design/gpu-feed.md)",
+      "commit": "b3d5d37d1",
+      "switch": "VICTORY_WIDE_OWN=1 VICTORY_FRONT_PIECES=1 VICTORY_SUBMIT_AHEAD=1",
+      "effect": "The submit thread is 96% busy and the card idles 27.8 ms/frame waiting for it",
+      "issue": 104
+    },
+    {
+      "id": "mem-types",
+      "title": "Placement by console memory type (no landing for write-combined/GPU-only)",
+      "category": "memory",
+      "status": "ready",
+      "source": "ours (docs/design/memory-types.md)",
+      "commit": "930ae1c6a",
+      "switch": "VICTORY_MEM_TYPES=1|2",
+      "effect": "~92% of fetched bytes are in write-combined memory",
+      "issue": 105
+    },
+    {
+      "id": "page-tiles",
+      "title": "Unified memory stage 1: physical pages on shared VRAM tiles, only changed chunks sent",
+      "category": "memory",
+      "status": "ready",
+      "source": "ours on XCL nvidia-dev 54225f58 (GPL-3.0-or-later)",
+      "commit": "db431e51e",
+      "switch": "VICTORY_PAGE_TILES=1 VICTORY_CARD_NO_CPU_SIDE=1",
+      "effect": "Expected ~13 MB/frame less upload and up to ~2 GB RAM back",
+      "issue": 106
     }
   ]
 }
