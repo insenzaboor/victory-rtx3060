@@ -2791,7 +2791,7 @@ impl State {
             } else if crate::residency::upload_refused() {
                 Some("uploads are refused for a moment after the host ran out of memory")
             } else if !crate::texture::UPLOAD_STAGED.get() {
-                Some("no upload was recorded (no console layout, an XOR mode, or no staging buffer)")
+                Some("no upload was recorded (no console layout, a layout without addressing, or no staging buffer)")
             } else {
                 None
             };

@@ -369,10 +369,24 @@ mod tests {
     /// first on its way, and a later one is the list's.
     #[test]
     fn a_placed_texture_is_filled_ahead_of_the_lists() {
+        // 256x256 BC7, nine levels, 4KB_S.
+        filled_ahead([3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0], 1024, 64, 16);
+    }
+
+    /// The same for a texture in a pipe and bank XOR mode (`64KB_R_X`, as
+    /// the console lays out render targets): its texels from title memory
+    /// reach the card, each from where the console's layout puts it.
+    #[test]
+    fn a_placed_texture_in_an_xor_mode_is_uploaded() {
+        // 256x256 RGBA8, nine levels.
+        filled_ahead([3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 28, 1, 0, 0x11b, 0, 0], 1024, 256, 4);
+    }
+
+    /// Level 0 of a placed texture of description words `desc` as the card
+    /// has it: `rows` rows of `pitch` bytes, elements of `element` bytes.
+    fn filled_ahead(desc: [u32; 14], pitch: usize, rows: usize, element: usize) {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         let Some(host) = crate::host::host() else { return };
-        // 256x256 BC7, nine levels.
-        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
         let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
         // SAFETY: memory of our own that stays.
         let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
@@ -400,11 +414,17 @@ mod tests {
         let layout = crate::resource::texture_memory(texture)
             .and_then(|(_, d)| crate::resource::texture_layout(&d).map(|t| t.planes[0].layout.clone()))
             .unwrap();
-        let (pitch, rows) = (1024usize, 64usize);
         let mut expected = vec![0u8; pitch * rows];
         // SAFETY: the memory above.
         let tiled = unsafe { std::slice::from_raw_parts(at, whole) };
         layout.detile(tiled, 0, 0, &mut expected, pitch, pitch * rows).unwrap();
+        // Element by element too, from where the layout says it lies.
+        let m = layout.mips[0];
+        for (x, y) in [(0, 0), (1, 0), (0, 1), (m.width - 1, m.height - 1), (37 % m.width, 29 % m.height)] {
+            let from = layout.offset(0, x, y, 0).unwrap() as usize;
+            let to = y as usize * pitch + x as usize * element;
+            assert_eq!(expected[to..to + element], tiled[from..from + element], "({x},{y})");
+        }
         let back = host.read_back_buffer((pitch * rows) as u64).unwrap();
         let list = host.new_list().unwrap();
         list.close();
@@ -412,9 +432,9 @@ mod tests {
         let footprint = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
             Offset: 0,
             Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
-                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(98),
-                Width: 256,
-                Height: 256,
+                Format: windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT(desc[8] as i32),
+                Width: desc[4],
+                Height: desc[6],
                 Depth: 1,
                 RowPitch: pitch as u32,
             },

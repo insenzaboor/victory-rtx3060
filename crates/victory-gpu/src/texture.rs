@@ -1753,7 +1753,16 @@ impl Staging {
                 linear.fill(0);
                 continue;
             }
-            if let Err(e) =
+            if linear_direct()
+                && let Some((at, row, depth)) = self.layout.linear_rows(mip, slice)
+                && row == pitch
+                && (f.Depth == 1 || depth == pitch * rows as usize)
+                && let Some(from) = tiled.get(at as usize..at as usize + linear.len())
+            {
+                // Console linear rows are the host's rows: one copy, no
+                // detile walk.
+                linear.copy_from_slice(from);
+            } else if let Err(e) =
                 self.layout
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
@@ -1762,6 +1771,19 @@ impl Staging {
             }
         }
     }
+}
+
+/// `VICTORY_LINEAR_DIRECT=1` (off by default): a linear console texture
+/// whose rows are the host copy's rows (same pitch, every row 256-byte
+/// aligned on both sides) is staged with one copy a subresource, not the
+/// detile walk. The layout library's linear layouts were checked against
+/// ours (`victory-formats` `tests/xg_corpus.rs`). The next step is no
+/// staging at all: such rows can be the source of the host's
+/// buffer-to-texture copy straight from title memory opened in place
+/// (`crate::inplace`), when the subresource's offset is 512-byte aligned.
+fn linear_direct() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LINEAR_DIRECT").is_some_and(|v| v == "1"))
 }
 
 /// Lets go of a title texture's staging buffer (lists that recorded an
@@ -2139,8 +2161,10 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         );
         return None;
     };
-    if layout.desc.swizzle.xor() {
-        once!(?desc, "texture contents in an XOR mode not uploaded");
+    // The pipe and bank XOR modes are detiled as Series S lays them out;
+    // MSAA (and `4KB_R_X`, which the console refuses) have no addressing.
+    if !layout.addressable() {
+        once!(?desc, "texture contents in a layout without addressing (MSAA) not uploaded");
         return None;
     }
     let host = host()?;
