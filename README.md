@@ -385,6 +385,10 @@ A tree of other people's work with a little on top; the history is kept.
   [discussion #520](https://github.com/trustno1-coder/VIctory-NVIDIA/discussions/520):
   [DueTonight](https://github.com/DueTonight) and
   [mikan123pro](https://github.com/mikan123pro).
+- **[XCL](https://github.com/xcl-dev/xcl)**: since its relicensing to
+  GPL-3.0-or-later (`06f90c198`), its driver heaps at the title's address
+  (`f2248f068` by Kalmarv, `f78e05bcc` by Prime1997) are ported here
+  (`VICTORY_UMA_DRIVER`); see [docs/THIRD_PARTY.md](docs/THIRD_PARTY.md).
 - NVIDIA Streamline, DLSS and Reflex are NVIDIA's; they are loaded at run time
   from a folder you supply.
 - Much of this fork's code was written with
