@@ -14,7 +14,8 @@
 //! Each entry is also translated in the forms a default-off switch gives it,
 //! where its DXIL differs from the plain one: wave-wide branches for console
 //! wave64 compute programs (`VICTORY_WAVE_WIDE=1`), f32-to-f16 conversions to
-//! nearest (`VICTORY_F16_NEAREST=1`).
+//! nearest (`VICTORY_F16_NEAREST=1`), LDS within a console wave
+//! (`VICTORY_LDS_IN_WAVE=1`).
 //!
 //! - `VICTORY_CORPUS_ONLY=text`: only ids containing `text`.
 //! - `VICTORY_CORPUS_DUMP=1`: the translations beside the corpus
@@ -51,6 +52,10 @@ const KNOWN: &[(&str, &str)] = &[
     (
         "halves.base.w64 [plain]",
         "f32-to-f16 conversions round toward zero on NVIDIA without VICTORY_F16_NEAREST=1 (its form matches)",
+    ),
+    (
+        "lds_in_wave.base.w64 [plain]",
+        "LDS shared within a console wave of 64 split over two host waves without VICTORY_LDS_IN_WAVE=1 (its form matches)",
     ),
 ];
 
@@ -438,6 +443,11 @@ fn translations(e: &Entry, bench: &Bench) -> Vec<(&'static str, Result<Vec<HostS
     let nearest = all(&containers);
     super::lower::TEST_F16_NEAREST.set(was);
     add(&mut out, "f16-nearest", nearest);
+    // LDS shared within a console wave keeping the console's waves (`VICTORY_LDS_IN_WAVE=1`).
+    let was = super::lds_in_wave::TEST_LDS_IN_WAVE.replace(Some(true));
+    let in_wave = all(&containers);
+    super::lds_in_wave::TEST_LDS_IN_WAVE.set(was);
+    add(&mut out, "lds-in-wave", in_wave);
     out
 }
 

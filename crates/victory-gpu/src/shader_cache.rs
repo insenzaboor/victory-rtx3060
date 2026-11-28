@@ -99,6 +99,16 @@ fn build() -> [u8; 32] {
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
         }
+        // Likewise, only when on: LDS shared within a console wave of a group of several
+        // keeps the console's waves (`VICTORY_LDS_IN_WAVE=1`, found by the GDK shader
+        // corpus's `lds_in_wave`).
+        if victory_shader::emit::lds_in_wave() {
+            tracing::info!(
+                "VICTORY_LDS_IN_WAVE=1: compute programs sharing LDS within a console wave keep the console's waves"
+            );
+            bytes.extend_from_slice(b"VICTORY_LDS_IN_WAVE=1");
+            bytes.push(0);
+        }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
         bytes
