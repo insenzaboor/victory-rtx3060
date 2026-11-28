@@ -1807,7 +1807,10 @@ fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) 
     resource[1] = 0;
     resource[13] = 0;
     // The union's first word, and the words of the dimension's member
-    // (unknown dimensions keep all of them).
+    // (unknown dimensions keep all of them). A multisampled 2D view (6)
+    // has none: its member is one word D3D12 names
+    // `UnusedField_NothingToDefine`, which the title leaves as its stack
+    // held it, a new shape for each such view.
     let (start, used) = if unordered {
         (2, match desc[1] {
             1 => 7,
@@ -1815,7 +1818,7 @@ fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) 
             3 => 3,
             4 => 2,
             5 => 4,
-            6 => 1,
+            6 => 0,
             7 => 2,
             8 => 3,
             _ => 8,
@@ -1828,7 +1831,7 @@ fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) 
             3 => 5,
             4 => 4,
             5 => 6,
-            6 => 1,
+            6 => 0,
             7 => 2,
             8 => 3,
             9 => 3,
@@ -2457,6 +2460,35 @@ mod tests {
         assert_eq!(words(at), words(other.as_ptr() as u64));
         create_cbv(null, &[0x140, 6, 512, 0], other.as_ptr() as u64);
         assert_ne!(words(at), words(other.as_ptr() as u64));
+    }
+
+    /// A multisampled 2D view's member of the union is a word no view reads
+    /// (`UnusedField_NothingToDefine`): views alike but for it are one shape,
+    /// of either kind; a multisampled array's two words are kept.
+    #[test]
+    fn multisampled_views_ignore_their_unused_word() {
+        if std::env::var_os("VICTORY_PLACED_NORMAL").is_some_and(|v| v == "0") {
+            return;
+        }
+        for (unordered, start) in [(false, 4usize), (true, 2)] {
+            let resource = [3, 0, 0, 0, 0x400, 0, 0x300, 0x10001, 0x1c, 4, 0, 0, 0x4, 0];
+            let desc = |junk: u32| -> [u32; 16] {
+                let mut d = [0u32; 16];
+                (d[0], d[1], d[start]) = (0x1c, 6, junk);
+                (d[10], d[11], d[12]) = (0x4000_0000, 0x2, 0x9);
+                d
+            };
+            let mut shapes: Vec<([u32; 14], [u32; 16])> =
+                (0..64u32).map(|n| normal_placed(unordered, resource, desc(n.wrapping_mul(0x9e37_79b9)))).collect();
+            shapes.dedup();
+            assert_eq!(shapes.len(), 1, "one shape (unordered: {unordered})");
+            assert_eq!(&shapes[0].1[10..13], &[0x4000_0000, 0x2, 0x9], "address and console words kept");
+            // The array (7) reads its first slice and count.
+            let mut d = desc(5);
+            (d[1], d[start + 1]) = (7, 3);
+            let (_, d) = normal_placed(unordered, resource, d);
+            assert_eq!((d[start], d[start + 1]), (5, 3));
+        }
     }
 
     /// A released resource's views go stale; the same view of a new
