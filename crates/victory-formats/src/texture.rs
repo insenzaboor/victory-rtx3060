@@ -14,7 +14,9 @@
 //! `GetMipTailDim`, `GetMaxNumMipsInTail`, `HwlComputeSurfaceInfoLinear`,
 //! `ComputeSurfaceAddrFromCoordMacroTiled`), and the 256-byte micro tile
 //! patterns in `MICRO` from `gfx10SwizzlePattern.h` (the RB+ tables, as on
-//! RDNA2). addrlib carries this notice:
+//! RDNA2). The pipe and bank XOR modes (`_X`, `_T`) are addressed as on
+//! Series S, from a rule and tables measured against the console's layout
+//! library (`coordinate_masks`). addrlib carries this notice:
 //!
 //! Copyright (C) 2007-2026 Advanced Micro Devices, Inc. All rights reserved.
 //! SPDX-License-Identifier: MIT
@@ -79,7 +81,8 @@ impl Swizzle {
     }
 
     /// Pipe and bank XOR modes (`_T`, `_X`): their addresses depend on the
-    /// GPU's pipe configuration.
+    /// GPU's pipe configuration. [`Layout`] addresses them as Series S lays
+    /// them out (see `coordinate_masks`).
     pub fn xor(self) -> bool {
         self.0 >= 16
     }
@@ -181,8 +184,213 @@ pub struct Layout {
     pattern: &'static SwizzlePattern,
 }
 
-type SwizzlePattern = [Vec<u32>; 3];
-static EMPTY_PATTERN: SwizzlePattern = [const { Vec::new() }; 3];
+/// Where coordinates land inside a block, per axis: x, y, and z (the depth
+/// inside a thick block; for thin layouts the array or depth slice, which
+/// only the XOR modes use).
+///
+/// Every mode's in-block offset is linear over GF(2) in the coordinate
+/// bits: the XOR of one mask per set bit. Without pipe or bank XOR each
+/// mask is one address bit and only coordinates inside the block have one;
+/// the XOR modes add bits to the masks and give masks to some coordinate
+/// bits above the block (and to slices). The block index is added apart.
+#[derive(Debug, PartialEq, Eq)]
+struct SwizzlePattern {
+    /// The offset for each coordinate inside the block (0..block).
+    low: [Vec<u32>; 3],
+    /// The masks of the coordinate bits above the block, from the first
+    /// one up (x / block width, ...); empty without XOR.
+    high: [Vec<u32>; 3],
+}
+
+static EMPTY_PATTERN: SwizzlePattern = SwizzlePattern {
+    low: [const { Vec::new() }; 3],
+    high: [const { Vec::new() }; 3],
+};
+
+impl SwizzlePattern {
+    fn new(masks: [Vec<u32>; 3], block: [u32; 3]) -> SwizzlePattern {
+        let mut low: [Vec<u32>; 3] = Default::default();
+        let mut high: [Vec<u32>; 3] = Default::default();
+        for axis in 0..3 {
+            let inside = block[axis].trailing_zeros() as usize;
+            let mut m = masks[axis].clone();
+            m.resize(m.len().max(inside), 0);
+            low[axis] = spread(&m[..inside]);
+            let mut above = m[inside..].to_vec();
+            while above.last() == Some(&0) {
+                above.pop();
+            }
+            high[axis] = above;
+        }
+        SwizzlePattern { low, high }
+    }
+}
+
+/// The XOR of the masks of the set bits of `v` (`v` counts blocks, the
+/// coordinate above the block).
+#[inline]
+fn fold(masks: &[u32], v: u32) -> u32 {
+    let mut v = if masks.len() < 32 { v & ((1 << masks.len()) - 1) } else { v };
+    let mut out = 0;
+    while v != 0 {
+        out ^= masks[v.trailing_zeros() as usize];
+        v &= v - 1;
+    }
+    out
+}
+
+/// Masks of the XOR modes measured from the console's layout library on
+/// Series S where no short rule gives them (see [`coordinate_masks`]):
+/// for each bit of x, y and z (thin: the slice), from bit 0, the address
+/// bits inside the 64 KiB block it flips. By log2 of the element size.
+struct Masks {
+    x: &'static [u16],
+    y: &'static [u16],
+    z: &'static [u16],
+}
+
+/// `64KB_R_X`, thin (2D, 1D, 3D by depth slice).
+const R_X: [Masks; 5] = [
+    // 1-byte elements, block 256x256.
+    Masks {
+        x: &[0x0001, 0x0002, 0x0004, 0x0008, 0x0200, 0x0c00, 0x1100, 0x4000, 0x8000, 0x2000],
+        y: &[0x0010, 0x0020, 0x0040, 0x0080, 0x0300, 0x0400, 0x2100, 0x8000, 0x4000],
+        z: &[0x0400, 0x0200],
+    },
+    // 2-byte elements, block 256x128.
+    Masks {
+        x: &[0x0002, 0x0004, 0x0008, 0x0080, 0x0200, 0x1400, 0x2100, 0x8000, 0x4000],
+        y: &[0x0010, 0x0020, 0x0040, 0x0800, 0x0300, 0x0400, 0x4100, 0x8000, 0x2000],
+        z: &[0x0400, 0x0200],
+    },
+    // 4-byte elements, block 128x128.
+    Masks {
+        x: &[0x0004, 0x0008, 0x0040, 0x0800, 0x0200, 0x2400, 0x4100, 0x8000],
+        y: &[0x0010, 0x0020, 0x0080, 0x1000, 0x0300, 0x0400, 0x8100, 0x4000, 0x2000],
+        z: &[0x0400, 0x0200],
+    },
+    // 8-byte elements, block 128x64.
+    Masks {
+        x: &[0x0008, 0x0020, 0x0040, 0x1000, 0x0200, 0x4400, 0x8100, 0x2000],
+        y: &[0x0010, 0x0080, 0x0800, 0x2000, 0x0300, 0x0400, 0x8100, 0x4000],
+        z: &[0x0400, 0x0200],
+    },
+    // 16-byte elements, block 64x64.
+    Masks {
+        x: &[0x0010, 0x0040, 0x0800, 0x2000, 0x0200, 0x8400, 0x4100],
+        y: &[0x0020, 0x0080, 0x1000, 0x4000, 0x0300, 0x0400, 0x8100, 0x2000],
+        z: &[0x0400, 0x0200],
+    },
+];
+
+/// `64KB_Z_X`, thin: `R_X` but for the 256-byte micro tile (Morton order).
+/// The library has no 16-byte elements in it.
+const Z_X: [Masks; 4] = [
+    Masks {
+        x: &[0x0001, 0x0004, 0x0010, 0x0040, 0x0200, 0x0c00, 0x1100, 0x4000, 0x8000, 0x2000],
+        y: &[0x0002, 0x0008, 0x0020, 0x0080, 0x0300, 0x0400, 0x2100, 0x8000, 0x4000],
+        z: &[0x0400, 0x0200],
+    },
+    Masks {
+        x: &[0x0002, 0x0008, 0x0020, 0x0080, 0x0200, 0x1400, 0x2100, 0x8000, 0x4000],
+        y: &[0x0004, 0x0010, 0x0040, 0x0800, 0x0300, 0x0400, 0x4100, 0x8000, 0x2000],
+        z: &[0x0400, 0x0200],
+    },
+    Masks {
+        x: &[0x0004, 0x0010, 0x0040, 0x0800, 0x0200, 0x2400, 0x4100, 0x8000],
+        y: &[0x0008, 0x0020, 0x0080, 0x1000, 0x0300, 0x0400, 0x8100, 0x4000, 0x2000],
+        z: &[0x0400, 0x0200],
+    },
+    Masks {
+        x: &[0x0008, 0x0020, 0x0080, 0x1000, 0x0200, 0x4400, 0x8100, 0x2000],
+        y: &[0x0010, 0x0040, 0x0800, 0x2000, 0x0300, 0x0400, 0x8100, 0x4000],
+        z: &[0x0400, 0x0200],
+    },
+];
+
+/// `64KB_D_X` 3D (thick blocks of the `S` 3D size, its own order). The
+/// library copies none with 8- or 16-byte elements.
+const D_X_3D: [Masks; 3] = [
+    // 1-byte elements, block 64x32x32.
+    Masks {
+        x: &[0x0001, 0x0002, 0x0040, 0x4000, 0x0200, 0x0400, 0x0100],
+        y: &[0x0008, 0x0010, 0x0800, 0x1000, 0x0300, 0x0400, 0x0100],
+        z: &[0x0004, 0x0020, 0x0080, 0x2000, 0x8000],
+    },
+    // 2-byte elements, block 32x32x32.
+    Masks {
+        x: &[0x0002, 0x0010, 0x2000, 0x8000, 0x0200, 0x0400, 0x0100],
+        y: &[0x0008, 0x0040, 0x0400, 0x1000, 0x0300, 0x0400, 0x0100],
+        z: &[0x0004, 0x0020, 0x0080, 0x0800, 0x4000],
+    },
+    // 4-byte elements, block 32x32x16.
+    Masks {
+        x: &[0x0004, 0x0010, 0x2000, 0x8000, 0x0200, 0x0400, 0x0100],
+        y: &[0x0008, 0x0040, 0x0400, 0x1000, 0x0300, 0x0400, 0x0100],
+        z: &[0x0020, 0x0080, 0x0800, 0x4000],
+    },
+];
+
+/// For each axis, the in-block address bits each coordinate bit flips,
+/// from bit 0 up; `None` where there is no addressing.
+///
+/// Without XOR: the bit [`pattern`] gives. The `S` and `D` XOR modes
+/// (`_T`, `_X`, 2D and thick 3D) follow one rule, found by measuring the
+/// console's layout library on Series S and checked against it address
+/// for address (`tests/xg_corpus.rs`): carry the mode's plain pattern on
+/// past the block (bits 16, 17... of a 64 KiB block, 12, 13... of a 4 KiB
+/// one, in the same axis order), then fold the bits just above the three
+/// pipe bits onto them, mirrored: thin, address bit 10 takes bit 11, 9
+/// takes 12, 8 takes 13; thick, 10 takes 11 and 12, 9 takes 13 and 14, 8
+/// takes 15 and 16. `_X` modes fold bits from outside the block too and
+/// flip bit 10 for odd array slices and 9 for slices 2 and 3 (of each 4);
+/// `_T` modes fold only bits inside the block and ignore the slice.
+///
+/// `R_X` and `Z_X` (thin) and `D_X` (thick 3D) have no such short rule
+/// here and take tables measured from the same library ([`R_X`], [`Z_X`],
+/// [`D_X_3D`]): numbers only, by an offline probe of its element offsets,
+/// one coordinate bit at a time; nothing of the library is in the repo.
+/// Its pipe bits are still regular in them: bit 9 is x4 ^ y4, bit 10
+/// x5 ^ y5, bit 8 y4 ^ x6 ^ y6, in elements.
+///
+/// shortcut: the masks are Series S's (the title's console); Series X has
+/// more pipes and other masks. `4KB_R_X` has none (the library refuses
+/// every texture in it).
+fn coordinate_masks(swizzle: Swizzle, thick: bool, element_log2: u32, block_log2: u32) -> Option<[Vec<u32>; 3]> {
+    let e = element_log2 as usize;
+    let measured = |t: &Masks| [t.x, t.y, t.z].map(|m| m.iter().map(|&v| u32::from(v)).collect());
+    match swizzle.0 {
+        24 if !thick => return Z_X.get(e).map(measured),
+        27 if !thick => return R_X.get(e).map(measured),
+        26 if thick => return D_X_3D.get(e).map(measured),
+        23 | 24 | 27 => return None,
+        _ => {}
+    }
+    let kind = if thick { 2 } else { usize::from(swizzle.display()) };
+    let xor = swizzle.xor();
+    let tiled_resource = matches!(swizzle.0, 17 | 18);
+    let top = if xor { 17 } else { block_log2 };
+    let width = if thick { 2 } else { 1 };
+    let mut masks = pattern(kind, element_log2, top).map(|bits| {
+        bits.iter()
+            .map(|&a| {
+                let mut m = if a < block_log2 { 1 << a } else { 0 };
+                if xor && !(tiled_resource && a >= block_log2) {
+                    for i in 0..3 {
+                        if (11 + width * i..11 + width * (i + 1)).contains(&a) {
+                            m ^= 1 << (10 - i);
+                        }
+                    }
+                }
+                m
+            })
+            .collect()
+    });
+    if xor && !thick && !tiled_resource {
+        masks[2] = vec![1 << 10, 1 << 9];
+    }
+    Some(masks)
+}
 
 /// Micro tile (256 bytes) patterns by log2 of the element size: for each
 /// address bit, the element coordinate bit it takes (`x0`, `y1`, `z0`...),
@@ -214,8 +422,10 @@ const MICRO: [[&[u8; 16]; 5]; 3] = [
     ],
 ];
 
-/// For each axis, the address bit each coordinate bit lands on.
-fn pattern(kind: usize, element_log2: u32, block_log2: u32) -> [Vec<u32>; 3] {
+/// For each axis, the address bit each coordinate bit lands on, for
+/// address bits below `top` (the block's log2 size, or past it to carry
+/// the pattern on beyond the block).
+fn pattern(kind: usize, element_log2: u32, top: u32) -> [Vec<u32>; 3] {
     let mut axes: [Vec<u32>; 3] = Default::default();
     let micro = MICRO[kind][element_log2 as usize];
     for bit in 0..8u32 {
@@ -234,34 +444,45 @@ fn pattern(kind: usize, element_log2: u32, block_log2: u32) -> [Vec<u32>; 3] {
         to[index] = bit;
     }
     let order: &[usize] = if kind == 2 { &[1, 0, 2] } else { &[1, 0] };
-    for (bit, axis) in (8..block_log2).zip(order.iter().cycle()) {
+    for (bit, axis) in (8..top).zip(order.iter().cycle()) {
         axes[*axis].push(bit);
     }
     axes
 }
 
-/// Byte offsets inside a block for coordinates 0..2^bits of one axis.
-fn spread(bits: &[u32]) -> Vec<u32> {
-    (0..1u32 << bits.len())
+/// Byte offsets inside a block for coordinates 0..2^masks of one axis:
+/// the XOR of the masks of each coordinate's set bits.
+fn spread(masks: &[u32]) -> Vec<u32> {
+    (0..1u32 << masks.len())
         .map(|c| {
-            bits.iter()
+            masks
+                .iter()
                 .enumerate()
-                .map(|(i, &to)| ((c >> i) & 1) << to)
-                .sum()
+                .filter(|&(i, _)| (c >> i) & 1 != 0)
+                .fold(0, |out, (_, &m)| out ^ m)
         })
         .collect()
 }
 
-/// Tables depend only on the micro-tile kind, block size and element size.
-/// Texture extents, mip placement and array slices only affect the base
-/// address, so layouts with the same key can share these immutable tables.
-fn shared_pattern(kind: usize, element_log2: u32, block_log2: u32) -> &'static SwizzlePattern {
-    // Indexed by MICRO kind, block size (256 B, 4 KiB, 64 KiB), then element size.
-    static PATTERNS: [[[OnceLock<SwizzlePattern>; 5]; 3]; 3] =
-        [const { [const { [const { OnceLock::new() }; 5] }; 3] }; 3];
-    let block_index = ((block_log2 - 8) / 4) as usize;
-    PATTERNS[kind][block_index][element_log2 as usize]
-        .get_or_init(|| pattern(kind, element_log2, block_log2).map(|bits| spread(&bits)))
+/// Tables depend only on the mode, whether the blocks are thick, and the
+/// element size (which give the block). Texture extents, mip placement
+/// and array slices only affect the base address, so layouts with the
+/// same key share these immutable tables. `None`: no addressing.
+fn shared_pattern(
+    swizzle: Swizzle,
+    thick: bool,
+    element_log2: u32,
+    block_log2: u32,
+    block: [u32; 3],
+) -> Option<&'static SwizzlePattern> {
+    // Indexed by mode, thick, then element size.
+    static PATTERNS: [[[OnceLock<Option<SwizzlePattern>>; 5]; 2]; 32] =
+        [const { [const { [const { OnceLock::new() }; 5] }; 2] }; 32];
+    PATTERNS[swizzle.0 as usize & 31][usize::from(thick)][element_log2 as usize]
+        .get_or_init(|| {
+            coordinate_masks(swizzle, thick, element_log2, block_log2).map(|m| SwizzlePattern::new(m, block))
+        })
+        .as_ref()
 }
 
 const MAX_MIPS: u32 = 16;
@@ -501,14 +722,8 @@ impl Layout {
         let slab = if thick { u64::from(block[2]) } else { 1 };
         let slice_size = slice_size * slab;
         let slices = slices / block[2];
-        let addressable = !d.swizzle.xor() && d.samples == 1;
-        let pattern = if addressable {
-            let kind = if thick {
-                2
-            } else {
-                usize::from(d.swizzle.display())
-            };
-            shared_pattern(kind, element_log2, block_log2)
+        let pattern = if d.samples == 1 {
+            shared_pattern(d.swizzle, thick, element_log2, block_log2, block).unwrap_or(&EMPTY_PATTERN)
         } else {
             &EMPTY_PATTERN
         };
@@ -527,14 +742,16 @@ impl Layout {
     }
 
     /// Whether [`Layout::offset`] and the copies work for this layout:
-    /// linear and the modes without pipe or bank XOR, single-sampled.
+    /// single-sampled, in any mode the console's library copies (the XOR
+    /// modes as on Series S), except `4KB_R_X`, which it refuses.
     ///
-    /// shortcut: no addressing for the XOR modes (`_X`, `_T`) and MSAA;
-    /// they need the GPU's pipe and bank configuration (Series X and S
-    /// differ). Titles use them for render targets and depth, which the
-    /// host renders; add them when a title copies into or out of one.
+    /// shortcut: no addressing for MSAA. Its samples are linear in the same
+    /// way (a mask per sample bit, measured), but the masks of x and y
+    /// change with the sample count, the library gives no MSAA copies to
+    /// check against, and the host cannot copy a buffer into an MSAA
+    /// texture; add it when a title reads or writes MSAA memory itself.
     pub fn addressable(&self) -> bool {
-        self.desc.swizzle == Swizzle::LINEAR || !self.pattern[0].is_empty()
+        self.desc.swizzle == Swizzle::LINEAR || !self.pattern.low[0].is_empty()
     }
 
     /// The slice and the depth inside it for `z` (an array slice or a 3D
@@ -570,27 +787,38 @@ impl Layout {
             let row = u64::from(y) * u64::from(m.pitch) + u64::from(x);
             return Ok(base + row * u64::from(self.desc.element_bytes));
         }
-        Ok(base + self.row(m, y, z) + self.column(m, x))
+        let (blocks, inside) = self.row(m, y, slice, z);
+        Ok(base + blocks + (self.column(m, x) ^ u64::from(inside)))
     }
 
-    /// The part of an address that depends on the row (and depth in a
-    /// thick block).
-    fn row(&self, m: &Mip, y: u32, z: u32) -> u64 {
+    /// The parts of an address that depend on the row, the slice (`slice`:
+    /// the array or depth slice, or a thick layout's slab) and the depth
+    /// `z` inside a thick block: the bytes its blocks add, and the bits it
+    /// flips inside the block.
+    fn row(&self, m: &Mip, y: u32, slice: u32, z: u32) -> (u64, u32) {
         let [bw, bh, _] = self.block;
+        let p = self.pattern;
         let log2 = self.alignment.trailing_zeros();
         // In the tail the pattern of the shifted position gives the mip's
         // offset inside the tail block.
         let y = y + m.tail.map_or(0, |t| t.y);
         let blocks = u64::from(y / bh) * u64::from(m.pitch / bw);
-        (blocks << log2) + u64::from(self.pattern[1][(y % bh) as usize] | self.pattern[2][z as usize])
+        let inside = p.low[1][(y % bh) as usize]
+            ^ fold(&p.high[1], y / bh)
+            ^ p.low[2][z as usize]
+            ^ fold(&p.high[2], slice);
+        (blocks << log2, inside)
     }
 
-    /// The part of an address that depends on the column.
+    /// The part of an address that depends on the column: the bytes of
+    /// the blocks before it plus its offset inside its block (the row's
+    /// bits are XORed into the latter, below the block bits).
     fn column(&self, m: &Mip, x: u32) -> u64 {
         let bw = self.block[0];
+        let p = self.pattern;
         let x = x + m.tail.map_or(0, |t| t.x);
         (u64::from(x / bw) << self.alignment.trailing_zeros())
-            + u64::from(self.pattern[0][(x % bw) as usize])
+            | u64::from(p.low[0][(x % bw) as usize] ^ fold(&p.high[0], x / bw))
     }
 
     /// Depth slices a subresource of mip `mip` covers: the mip's depth for
@@ -730,8 +958,10 @@ impl Layout {
             return Err(Error::TooSmall);
         }
         let linear = self.desc.swizzle == Swizzle::LINEAR;
-        // The row and depth contribute one common base to every column, so
-        // the same contiguous runs repeat on every row, including mip tails.
+        // The row and depth contribute one common base to every column, and
+        // in the XOR modes bits XORed into every column's offset inside its
+        // block (above the bits that step through a run), so the same
+        // contiguous runs repeat on every row, including mip tails.
         let mut runs = Vec::new();
         if !linear {
             let mut first_linear = 0;
@@ -754,6 +984,14 @@ impl Layout {
             body.iter()
                 .all(|&(offset, _, len)| len == size && offset.is_multiple_of(size))
         });
+        // The address bits that step within some run: a row's XOR bits
+        // must leave them alone for its runs to stay whole (they do in
+        // every mode: a row and a column share only pipe and bank bits,
+        // from 256 up, and no run crosses a 256-byte micro tile).
+        let stepping = runs.iter().fold(0usize, |acc, &(offset, _, len)| {
+            let changed = offset ^ (offset + len.max(1) - 1);
+            acc | usize::MAX.checked_shr(changed.leading_zeros()).unwrap_or(0)
+        });
         for z in 0..depth {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
@@ -762,22 +1000,32 @@ impl Layout {
                 if linear {
                     let tiled_row = base + u64::from(y) * u64::from(m.pitch) * n as u64;
                     copy_run::<DETILE>(src, dst, tiled_row as usize, linear_row, bytes);
-                } else {
-                    let tiled_row = (base + self.row(m, y, inner)) as usize;
-                    match chunk_size {
-                        Some(8) if tiled_row.is_multiple_of(8) => {
-                            copy_runs::<8, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        Some(16) if tiled_row.is_multiple_of(16) => {
-                            copy_runs::<16, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        Some(32) if tiled_row.is_multiple_of(32) => {
-                            copy_runs::<32, DETILE>(src, dst, body, tiled_row, linear_row)
-                        }
-                        _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, linear_row),
-                    }
-                    copy_runs::<0, DETILE>(src, dst, last, tiled_row, linear_row);
+                    continue;
                 }
+                let (blocks, inside) = self.row(m, y, s, inner);
+                let tiled_row = (base + blocks) as usize;
+                let xor = inside as usize;
+                if xor & stepping != 0 {
+                    // Never seen; element by element to stay exact.
+                    for x in 0..m.width {
+                        let tiled = tiled_row + (self.column(m, x) as usize ^ xor);
+                        copy_run::<DETILE>(src, dst, tiled, linear_row + x as usize * n, n);
+                    }
+                    continue;
+                }
+                match chunk_size {
+                    Some(8) if (tiled_row | xor).is_multiple_of(8) => {
+                        copy_runs::<8, DETILE>(src, dst, body, tiled_row, xor, linear_row)
+                    }
+                    Some(16) if (tiled_row | xor).is_multiple_of(16) => {
+                        copy_runs::<16, DETILE>(src, dst, body, tiled_row, xor, linear_row)
+                    }
+                    Some(32) if (tiled_row | xor).is_multiple_of(32) => {
+                        copy_runs::<32, DETILE>(src, dst, body, tiled_row, xor, linear_row)
+                    }
+                    _ => copy_runs::<0, DETILE>(src, dst, body, tiled_row, xor, linear_row),
+                }
+                copy_runs::<0, DETILE>(src, dst, last, tiled_row, xor, linear_row);
             }
         }
         Ok(())
@@ -802,28 +1050,30 @@ fn copy_run<const DETILE: bool>(
 /// A row of equal runs is contiguous in linear memory. Treat it as a
 /// slice of arrays so only the tiled chunk needs a bounds check per copy.
 /// Use the byte ranges for irregular runs and the last run of each row.
+/// `xor`: the row's bits flipped in each run's offset inside its block.
 fn copy_runs<const N: usize, const DETILE: bool>(
     src: &[u8],
     dst: &mut [u8],
     runs: &[(usize, usize, usize)],
     tiled_row: usize,
+    xor: usize,
     linear_row: usize,
 ) {
     if N == 0 {
         for &(tiled, linear, len) in runs {
-            copy_run::<DETILE>(src, dst, tiled_row + tiled, linear_row + linear, len);
+            copy_run::<DETILE>(src, dst, tiled_row + (tiled ^ xor), linear_row + linear, len);
         }
     } else if DETILE {
         let tiled = src.as_chunks::<N>().0;
         let linear = dst[linear_row..][..runs.len() * N].as_chunks_mut::<N>().0;
         for (out, &(offset, ..)) in linear.iter_mut().zip(runs) {
-            *out = tiled[(tiled_row + offset) / N];
+            *out = tiled[(tiled_row + (offset ^ xor)) / N];
         }
     } else {
         let tiled = dst.as_chunks_mut::<N>().0;
         let linear = src[linear_row..][..runs.len() * N].as_chunks::<N>().0;
         for (input, &(offset, ..)) in linear.iter().zip(runs) {
-            tiled[(tiled_row + offset) / N] = *input;
+            tiled[(tiled_row + (offset ^ xor)) / N] = *input;
         }
     }
 }
@@ -1086,8 +1336,8 @@ mod tests {
                 let [w, h, d] = l.block;
                 assert_eq!(u64::from(w * h * d) << e, 1 << log2, "{log2} {e}");
                 // The pattern covers exactly the block's coordinates.
-                assert_eq!(l.pattern[0].len() as u32, w);
-                assert_eq!(l.pattern[1].len() as u32, h);
+                assert_eq!(l.pattern.low[0].len() as u32, w);
+                assert_eq!(l.pattern.low[1].len() as u32, h);
             }
         }
         // 64 KiB, 16-byte elements: 64x64 (a 256x256 BC7 texture).
@@ -1121,6 +1371,20 @@ mod tests {
                 depth: 16,
                 ..desc(64, 32, 7, 4, Swizzle::SW_4KB_S)
             },
+            // The XOR modes.
+            Desc { depth: 5, ..desc(100, 60, 7, 4, Swizzle::SW_64KB_R_X) },
+            Desc { depth: 3, ..desc(70, 70, 4, 16, Swizzle::SW_4KB_S_X) },
+            desc(255, 129, 8, 1, Swizzle::SW_64KB_Z_X),
+            Desc { depth: 2, ..desc(64, 64, 7, 16, Swizzle::SW_64KB_D_X) },
+            desc(40, 9, 3, 2, Swizzle::SW_64KB_S_T),
+            Desc { depth: 2, ..desc(130, 70, 8, 8, Swizzle::SW_64KB_D_T) },
+            Desc { depth: 6, ..desc(33, 17, 6, 8, Swizzle::SW_4KB_D_X) },
+            Desc { depth: 4, ..desc(300, 20, 9, 2, Swizzle::SW_64KB_S_X) },
+            Desc { dimension: Dimension::Tex3d, depth: 40, ..desc(33, 17, 6, 4, Swizzle::SW_64KB_S_X) },
+            Desc { dimension: Dimension::Tex3d, depth: 16, ..desc(64, 32, 7, 2, Swizzle::SW_64KB_D_X) },
+            Desc { dimension: Dimension::Tex3d, depth: 9, ..desc(30, 20, 5, 8, Swizzle::SW_64KB_R_X) },
+            Desc { dimension: Dimension::Tex3d, depth: 20, ..desc(16, 16, 4, 16, Swizzle::SW_4KB_S_X) },
+            Desc { dimension: Dimension::Tex3d, depth: 33, ..desc(40, 40, 6, 1, Swizzle::SW_64KB_S_T) },
         ];
         for d in cases {
             let l = Layout::new(&d).unwrap();
@@ -1172,13 +1436,26 @@ mod tests {
             Swizzle::SW_4KB_D,
             Swizzle::SW_64KB_S,
             Swizzle::SW_64KB_D,
+            Swizzle::SW_64KB_S_T,
+            Swizzle::SW_64KB_D_T,
+            Swizzle::SW_4KB_S_X,
+            Swizzle::SW_4KB_D_X,
+            Swizzle::SW_64KB_Z_X,
+            Swizzle::SW_64KB_S_X,
+            Swizzle::SW_64KB_D_X,
+            Swizzle::SW_64KB_R_X,
         ] {
             for n in [1, 2, 4, 8, 16] {
                 let l = Layout::new(&Desc {
-                    depth: 2,
+                    depth: 3,
                     ..desc(73, 39, 7, n, swizzle)
                 })
                 .unwrap();
+                // The console's library has no 16-byte depth mode.
+                if swizzle == Swizzle::SW_64KB_Z_X && n == 16 {
+                    assert!(!l.addressable());
+                    continue;
+                }
                 let n = n as usize;
                 let tiled: Vec<_> = (0..l.size)
                     .map(|i| (i.wrapping_mul(0x9e37_79b9) >> 24) as u8)
@@ -1235,6 +1512,43 @@ mod tests {
         assert_eq!(l.offset(0, 0, 16, 0), Ok(8192));
     }
 
+    /// XOR modes, as the console's layout library places these elements on
+    /// Series S: x and y bits above the block and the array slice flip
+    /// pipe and bank bits inside it.
+    #[test]
+    fn hand_checked_xor_addresses() {
+        let l = Layout::new(&Desc { depth: 4, ..desc(1024, 1024, 1, 4, Swizzle::SW_64KB_R_X) }).unwrap();
+        assert_eq!(l.slice_size, 4 << 20);
+        for (x, y, z, address) in [
+            (32, 0, 0, 9216),
+            (128, 0, 0, 98304),
+            (0, 256, 0, 1056768),
+            (0, 0, 1, 4195328),
+            (0, 0, 3, 12584448),
+            (5, 7, 2, 8389364),
+            (300, 500, 3, 14339264),
+        ] {
+            assert_eq!(l.offset(0, x, y, z), Ok(address), "R_X ({x},{y},{z})");
+        }
+        let l = Layout::new(&Desc { depth: 2, ..desc(64, 64, 1, 4, Swizzle::SW_4KB_S_X) }).unwrap();
+        for (x, y, z, address) in [(32, 0, 0, 4352), (0, 32, 0, 8704), (8, 0, 0, 512), (0, 0, 1, 17408), (40, 50, 1, 28960)] {
+            assert_eq!(l.offset(0, x, y, z), Ok(address), "4KB_S_X ({x},{y},{z})");
+        }
+        let l = Layout::new(&Desc {
+            dimension: Dimension::Tex3d,
+            depth: 64,
+            ..desc(64, 64, 1, 4, Swizzle::SW_64KB_S_X)
+        })
+        .unwrap();
+        for (x, y, z, address) in [(16, 0, 0, 33024), (0, 0, 16, 262400), (33, 7, 21, 328764)] {
+            assert_eq!(l.offset(0, x, y, z), Ok(address), "3D S_X ({x},{y},{z})");
+        }
+        // No MSAA addressing; the library refuses every 4KB_R_X texture.
+        let msaa = Layout::new(&Desc { samples: 4, ..desc(64, 64, 1, 4, Swizzle::SW_64KB_R_X) }).unwrap();
+        assert!(!msaa.addressable());
+        assert!(!Layout::new(&desc(64, 64, 1, 4, Swizzle::SW_4KB_R_X)).unwrap().addressable());
+    }
+
     #[test]
     fn layouts_share_identical_swizzle_tables() {
         for (swizzle, kind, dimension, block_log2) in [
@@ -1262,8 +1576,10 @@ mod tests {
                     ..d
                 })
                 .unwrap();
-                let expected = pattern(kind, element_log2, block_log2).map(|bits| spread(&bits));
-                assert_eq!(first.pattern, &expected);
+                let expected = pattern(kind, element_log2, block_log2)
+                    .map(|bits| spread(&bits.iter().map(|&b| 1 << b).collect::<Vec<_>>()));
+                assert_eq!(first.pattern.low, expected);
+                assert!(first.pattern.high.iter().all(Vec::is_empty));
                 assert!(std::ptr::eq(first.pattern, second.pattern));
                 assert!(std::ptr::eq(first.pattern, first.clone().pattern));
             }
@@ -1522,7 +1838,7 @@ mod tests {
         assert_eq!(t.planes[0].layout.size, 1920 * 1152 * 4);
         assert_eq!(t.planes[1].offset, t.planes[0].layout.size);
         assert_eq!(t.planes[1].layout.size, 2048 * 1280);
-        assert!(!t.planes[0].layout.addressable());
+        assert!(t.planes.iter().all(|p| p.layout.addressable()));
     }
 
     #[test]
