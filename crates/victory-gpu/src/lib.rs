@@ -54,6 +54,8 @@ pub static MNK_BINDINGS_CHANGED: std::sync::atomic::AtomicU32 = std::sync::atomi
 mod indirect;
 #[cfg(windows)]
 mod inplace;
+pub mod layout_probe;
+pub mod memtypes;
 #[cfg(windows)]
 mod port;
 #[cfg(windows)]

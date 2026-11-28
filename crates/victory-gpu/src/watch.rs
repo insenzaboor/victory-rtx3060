@@ -3107,6 +3107,7 @@ pub(crate) fn install() {
             // SAFETY: the context the system passes, to go on from.
             && crate::titlewrite::store(unsafe { &mut *context }, at)
         {
+            crate::layout_probe::write_fault(at, true);
             return EXCEPTION_CONTINUE_EXECUTION;
         }
         if unlocked() && PROTECTED.any(block, block + 1) {
@@ -3153,6 +3154,7 @@ pub(crate) fn install() {
             let waited = began.elapsed();
             let opened = open(&mut g, at, at + 1);
             if opened != 0 {
+                crate::layout_probe::write_fault(at, false);
                 g.opened(block);
                 drop(g);
                 #[cfg(feature = "diagnostics")]
