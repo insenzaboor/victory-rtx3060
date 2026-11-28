@@ -2556,6 +2556,10 @@ pub fn writing(at: usize, len: usize) {
     // A guarded page of a kept landing fails a kernel write: it lands, and
     // its guard goes, first (`crate::landdefer`).
     crate::landdefer::kernel_touches(at, len);
+    // (Views the runtime keeps in its books alone are not made real here:
+    // the runtime tells of DirectStorage's writes into pages through this,
+    // which need no view of the title's; our own writes through the kernel
+    // make them real before, `copy_mapped`.)
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -3097,6 +3101,17 @@ static LAZY_VIEWS: std::sync::OnceLock<fn(usize, usize) -> bool> = std::sync::On
 /// the host's until something touches them. `materialize` makes them one.
 pub fn use_lazy_views(materialize: fn(usize, usize) -> bool) {
     let _ = LAZY_VIEWS.set(materialize);
+}
+
+/// Whether the runtime may keep the views of page-mapping copies into
+/// memory the console's CPU cannot reach in its books alone
+/// (`VICTORY_PAGE_MAP_GPU_ONLY`): only when every reader of ours of title
+/// memory takes the fault (our own copies, `crate::safecopy`), what shaders
+/// wrote lands through our own view of the pages (`VICTORY_LAND_BESIDE`),
+/// and the card reads none of it in place (`VICTORY_INPLACE`,
+/// `VICTORY_UMA_DRIVER`).
+pub fn lazy_views_allowed() -> bool {
+    crate::safecopy::on() && crate::land::beside() && crate::inplace::level() == 0 && !crate::uma_driver::on()
 }
 
 /// Makes title memory `[at, at + len)` that the runtime mapped lazily a

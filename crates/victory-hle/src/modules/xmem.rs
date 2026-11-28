@@ -1265,7 +1265,7 @@ pub(crate) fn map_costs() -> Option<String> {
     let mut soft = soft_since(&mut BEFORE.lock().unwrap_or_else(|e| e.into_inner())).to_vec();
     soft[Soft::ReadBytes as usize] >>= 10;
     soft.push(LAZY_N.load(Ordering::Relaxed) as u64);
-    let books = lazy_views() || soft_views() != 0;
+    let books = lazy_views() || soft_views() != 0 || GPU_ONLY[0].load(Ordering::Relaxed) > 0;
     let n: Vec<u64> = mapping.iter().chain(if books { &soft[..] } else { &[] }).copied().collect();
     let time = |i: usize| matches!(i, 2 | 3 | 4 | 6 | 8 | 10 | 12 | 14);
     (n[0] + n[5] > 0).then(|| {
@@ -1774,7 +1774,118 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
 
 /// [`map_alias`], not counted as a call of its own.
 fn alias(to: u64, from: u64, len: u64) -> bool {
-    alias_as(to, from, len, alias_runs(), soft_views() & SOFT_COPIES != 0)
+    let copies = soft_views() & SOFT_COPIES != 0;
+    // Into memory the console's CPU cannot reach: the GPU's page tables
+    // only (`VICTORY_PAGE_MAP_GPU_ONLY`).
+    let gpu_only = !copies && gpu_only_over(to as usize, len as usize);
+    if gpu_only {
+        GPU_ONLY[0].fetch_add(len / PAGE as u64, Ordering::Relaxed);
+    }
+    alias_as(to, from, len, alias_runs(), copies || gpu_only)
+}
+
+// ------------------------------------------- page-mapping copies, GPU only
+
+/// `VICTORY_PAGE_MAP_GPU_ONLY=1` (off by default; a `VICTORY_AB` switch in
+/// diagnostics builds): the GPU's page-mapping copies (`CopyPageMappings`)
+/// into memory the console's CPU cannot reach keep their views in our books
+/// alone, as `VICTORY_SOFT_VIEWS=copies` keeps every page-mapping copy's
+/// ([`soft_views`], [`map_lazy`]). The GPU side is told of each page as for
+/// any mapping: the in-place records (`title_memory_view`), the page tiles,
+/// which link their tiles anew (`pagetile::remapped`), and the copies
+/// (`title_memory_remapped`). The CPU's address space is not changed: a
+/// remap over a page in the books costs no system call, one over a page the
+/// host shows costs one (the unmap) instead of two. The host's view is made
+/// when something touches the page (the GPU side's fault handler, the
+/// kernel's writes the runtime or the GPU side announce, the title's calls
+/// about the memory: [`materialize_for`]).
+///
+/// On the console these copies write only the GPU's page tables, and the
+/// CPU's half of their destination's protection is no access
+/// (`victory_gpu::memtypes::cpu_cannot_reach`, q15's `0x801` reservation):
+/// the title cannot observe the difference. Unlike `VICTORY_SOFT_VIEWS`
+/// it leaves every other view as it was.
+fn gpu_only() -> bool {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(on) = victory_gpu::switched("VICTORY_PAGE_MAP_GPU_ONLY") {
+        return on && gpu_only_allowed();
+    }
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let asked = std::env::var("VICTORY_PAGE_MAP_GPU_ONLY").is_ok_and(|v| v.trim() == "1");
+        let allowed = asked && gpu_only_allowed();
+        if asked && !allowed {
+            tracing::warn!(
+                "VICTORY_PAGE_MAP_GPU_ONLY=1 needs our own copies of title memory (VICTORY_SAFE_COPY), landings through \
+                 our own views (VICTORY_LAND_BESIDE), no in-place card memory (VICTORY_INPLACE, VICTORY_UMA_DRIVER) and no \
+                 homes (VICTORY_PORT_DRIVER): off"
+            );
+        } else if allowed {
+            tracing::warn!(
+                "VICTORY_PAGE_MAP_GPU_ONLY=1: page-mapping copies into memory the CPU cannot reach keep their views in the \
+                 books alone; the host's view of a page is made when something touches it"
+            );
+        }
+        allowed
+    });
+    *ON
+}
+
+/// Whether the switch was asked for at all (the variable, or named in
+/// `VICTORY_AB`): the title's `VirtualQuery` and `VirtualProtect` are then
+/// taken ([`module`]), as with `VICTORY_SOFT_VIEWS`.
+fn gpu_only_asked() -> bool {
+    std::env::var("VICTORY_PAGE_MAP_GPU_ONLY").is_ok_and(|v| v.trim() == "1")
+        || std::env::var("VICTORY_AB").is_ok_and(|v| v.split(',').any(|s| s.trim() == "VICTORY_PAGE_MAP_GPU_ONLY"))
+}
+
+/// What the switch needs (`victory_gpu::lazy_views_allowed`), and no homes.
+fn gpu_only_allowed() -> bool {
+    victory_gpu::lazy_views_allowed() && !ANY_HOME.load(Ordering::Acquire)
+}
+
+/// Whether a page-mapping copy to `[to, to + len)` goes to the GPU side
+/// only: the switch, and [`gpu_only_fits`] with the memory-type map. The
+/// GPU side's hooks for views in the books alone are given the first time.
+fn gpu_only_over(to: usize, len: usize) -> bool {
+    if !gpu_only() || !gpu_only_fits(to, len, victory_gpu::memtypes::cpu_cannot_reach) {
+        return false;
+    }
+    static HOOKS: std::sync::Once = std::sync::Once::new();
+    HOOKS.call_once(use_soft_views);
+    true
+}
+
+/// Whole pages, memory the console's CPU cannot reach (`unreachable`), and
+/// no home's.
+fn gpu_only_fits(to: usize, len: usize, unreachable: impl Fn(usize, usize) -> bool) -> bool {
+    len > 0 && to.is_multiple_of(PAGE) && len.is_multiple_of(PAGE) && unreachable(to, len) && !in_home(to, len)
+}
+
+/// Since the start: pages page-mapping copies put in the books alone for
+/// the GPU only ([`gpu_only`]).
+static GPU_ONLY: [AtomicU64; 1] = [const { AtomicU64::new(0) }; 1];
+
+/// For the streaming log: what [`gpu_only`] did since the start, if it did
+/// anything (views in the books alone, of any switch, are counted together
+/// after it).
+pub fn gpu_only_line() -> Option<String> {
+    let pages = GPU_ONLY[0].load(Ordering::Relaxed);
+    let n = |what: Soft| SOFT_N[what as usize].load(Ordering::Relaxed);
+    (pages > 0).then(|| {
+        format!(
+            "page-mapping copies for the GPU only (VICTORY_PAGE_MAP_GPU_ONLY): {pages} pages since the start; views in the \
+             books alone since the start: {} noted, {} let go untouched, {} made real ({} by a fault of the title's code, {} \
+             by other code, {} asked for by the GPU side, {} by the title's calls); {} in the books now",
+            n(Soft::Noted),
+            n(Soft::Gone),
+            n(Soft::Real),
+            n(Soft::FaultTitle),
+            n(Soft::FaultOther),
+            n(Soft::Asked),
+            n(Soft::TitleCall),
+            LAZY_N.load(Ordering::Relaxed)
+        )
+    })
 }
 
 /// [`alias`]; `runs`: a view per run of consecutive section pages
@@ -1946,7 +2057,9 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
     }
     let _costed = Costed::begin(None);
     lift_thread();
-    if side_by_side() <= 1 {
+    // (Copies for the GPU only, `VICTORY_PAGE_MAP_GPU_ONLY`: all of them in
+    // the books, or none of them, as before.)
+    if side_by_side() <= 1 || ranges.iter().all(|&(to, _, len)| gpu_only_over(to as usize, len as usize)) {
         return ranges.iter().all(|&(to, from, len)| alias(to, from, len));
     }
     // By the page: the address, and the one whose page it is to show.
@@ -3233,7 +3346,7 @@ extern "system" fn title_virtual_protect(address: *const c_void, size: usize, pr
 pub(crate) fn module() -> HleModule {
     // (Asked of the environment here, not of [`soft_views`], which says what
     // it does to a log that is not open yet.)
-    let soft = std::env::var_os("VICTORY_SOFT_VIEWS").is_some_and(|v| v != "0");
+    let soft = std::env::var_os("VICTORY_SOFT_VIEWS").is_some_and(|v| v != "0") || gpu_only_asked();
     let asks = [
         crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize },
         crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize },
@@ -3685,6 +3798,26 @@ mod tests {
     /// views are; mapped anew or unmapped they change with no view of the
     /// host's; a touch of the CPU's maps one with its pages' bytes, and it is
     /// a view as any other from then on.
+    /// `VICTORY_PAGE_MAP_GPU_ONLY`: only copies of whole pages into memory
+    /// the console's CPU cannot reach go to the GPU side alone; off unless
+    /// asked for, and then nothing is counted.
+    #[test]
+    fn copies_for_the_gpu_only_are_whole_pages_the_cpu_cannot_reach() {
+        const AT: usize = 0x5_0000_0000;
+        let unreachable = |_: usize, _: usize| true;
+        let reachable = |_: usize, _: usize| false;
+        assert!(gpu_only_fits(AT, PAGE, unreachable));
+        assert!(gpu_only_fits(AT + PAGE, 3 * PAGE, unreachable));
+        assert!(!gpu_only_fits(AT, PAGE, reachable), "the CPU may touch it there");
+        assert!(!gpu_only_fits(AT + 4096, PAGE, unreachable), "not on a page");
+        assert!(!gpu_only_fits(AT, PAGE + 4096, unreachable), "not whole pages");
+        assert!(!gpu_only_fits(AT, 0, unreachable));
+        if !gpu_only_asked() {
+            assert!(!gpu_only() && !gpu_only_over(AT, PAGE));
+            assert!(gpu_only_line().is_none());
+        }
+    }
+
     #[test]
     fn views_in_the_books_alone_are_read_from_their_pages() {
         use_soft_views();

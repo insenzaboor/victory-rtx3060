@@ -3,6 +3,9 @@
 Status: built, behind `VICTORY_LAND_DEFERRED=1`, off by default and
 flippable with `VICTORY_AB` in diagnostics builds. Ported from `av-exact`
 to `tn-landing` ("On this base" below). Not run in the game yet.
+
+The second switch of the same review, `VICTORY_PAGE_MAP_GPU_ONLY=1`, is
+described at the end.
 Unit tests and `cargo check` only. Code: `crates/victory-gpu/src/landdefer.rs`
 (the switch, the order rule, the book of what waits, the guards, the counts)
 and `crates/victory-gpu/src/host.rs` (`Host::relay_land`,
@@ -338,13 +341,102 @@ Read it against the card line's "pieces compared ... fetched" and the landing
 line's merging time. "Held already by one kept" is what the merge saved.
 "Tells bare" against "covered" says how much room the title leaves.
 
+## `VICTORY_PAGE_MAP_GPU_ONLY=1`
+
+Status: built, off by default, flippable with `VICTORY_AB` in diagnostics
+builds. Ported from `av-exact`. Not run in the game yet.
+
+**What it does.** The GPU's page-mapping copies (`CopyPageMappingsBatchX` →
+`xmem::map_alias` / `map_aliases`) go into memory reserved with no CPU
+access. In q15 that is the `0x801` reservation at `0x500000000`
+(`memtypes::cpu_cannot_reach`). Those copies keep their views in our books
+alone and leave the CPU's address space as it is. They still tell the GPU
+side of each page as any mapping does:
+
+- the in-place records, through `title_memory_view`;
+- the page tiles, which link their tiles anew on a remap
+  (`pagetile::remapped`, `before_sends`);
+- the copies, through `title_memory_remapped`.
+
+**On this base** it is a narrower `VICTORY_SOFT_VIEWS=copies`. This base
+already keeps views in the books alone (`xmem::map_lazy`, the `LAZY`
+book, `watch::SoftViews`), with the GPU side's reads served from the pages
+(`soft_read`), its guards kept in the books, and the host's view made when
+something touches the page (`materialize_for`). `av-exact` had none of this
+and carried its own lazy set in `Physical`. Here the switch only decides,
+copy by copy, that a copy into CPU-unreachable memory takes that path
+(`xmem::alias` → `alias_as(.., lazy)`). Every other view stays a host view.
+`VICTORY_SOFT_VIEWS=copies` or `=1` already covers these copies and more, so
+with either of them the switch changes nothing.
+
+- The first such copy gives the GPU side the hooks of views in the books
+  alone (`use_soft_views`), once.
+- With the switch asked for, the title's `VirtualQuery` and
+  `VirtualProtect` are taken too, as with `VICTORY_SOFT_VIEWS`. They make a
+  view in the books real first.
+- The kernel does not fault into the handler. `kernel_writing` (file reads,
+  DirectStorage's memory destinations) and our own copies through the
+  kernel (`copy_mapped`) make such views real first, as for
+  `VICTORY_SOFT_VIEWS`. `watch::writing` does not: the runtime tells of
+  DirectStorage's writes into pages through it, and those need no view of
+  the title's. (`av-exact` made lazy pages real there.)
+- `map_aliases` with several mapping threads (`VICTORY_MAP_THREADS`): a
+  batch whose copies all go to the GPU only is done copy by copy into the
+  books. A mixed batch maps as before, and every page it lands on is a
+  host view.
+
+**What the title could observe, and why it cannot.**
+
+- **The destination's CPU half is no access.** On the console a title
+  access faults too. Here it makes the view and goes on.
+- **The source pool** is untouched.
+- **The result** is the same: success, and the same failure for a source
+  page that is not mapped physical memory.
+- **`XMemVirtualQuery`, `VirtualQuery` and `VirtualProtect` there** make the
+  view real first.
+
+**When it stays off** (`victory_gpu::lazy_views_allowed`, said once):
+
+- without our own copies of title memory (`VICTORY_SAFE_COPY`), since they
+  take the fault;
+- without landings through our own views (`VICTORY_LAND_BESIDE`), since a
+  landing into a view then writes by address;
+- with in-place card memory (`VICTORY_INPLACE` > 0, `VICTORY_UMA_DRIVER`),
+  where the card reads title memory through the CPU's mapping;
+- with homes (`VICTORY_PORT_DRIVER`).
+
+**With kept landings.** Pages in views are never kept
+(`landdefer::may_keep`), so a copy for the GPU only never moves a kept
+piece. Landings into such a page go through our own view of the section,
+not the CPU's address.
+
+**Risks.**
+
+- **A thread that holds the views (`HOLDING`) and faults.** It is not made
+  real there, and the fault goes on as before: our copy fails and reads
+  zeros, a title access crashes. Our mapping calls touch no title memory
+  while they hold the views, so this should not happen.
+- **What it saves.** It saves only the remaps of pages nothing on the CPU
+  side touches before the next remap. A page a copy or a texture reads by
+  address after each remap costs a fault and a map where a map was. The GPU
+  side's own reads come from the pages and cost nothing.
+- **Not run.**
+
+**Counted.** These counts appear:
+
+- the streaming log's M line (`VICTORY_DSTORAGE_LOG`), with the views kept
+  in the books (noted, let go, made real and by whom);
+- after DirectStorage's 5 s line (while it reads), as `page-mapping copies
+  for the GPU only (VICTORY_PAGE_MAP_GPU_ONLY): .. pages since the start;
+  ...`.
+
 ## A game run
 
-    VICTORY_AB=20,VICTORY_LAND_DEFERRED
+    VICTORY_AB=20,VICTORY_LAND_DEFERRED,VICTORY_PAGE_MAP_GPU_ONLY
     VICTORY_COHERENCY=1 VICTORY_SUBMIT_STAGES=1
 
-Keep q15's other settings. That is `VICTORY_RELAY` as in q15, with no
-`VICTORY_LAND_NOT` and no `VICTORY_SKIP_WC_BACK`. Read:
+Keep q15's other settings. That is `VICTORY_RELAY` as in q15, and no
+`VICTORY_SOFT_VIEWS` (which covers the copies already). Read:
 
 - the "landings kept" line;
 - the "coherency points" line ("tells ... without");
@@ -353,7 +445,9 @@ Keep q15's other settings. That is `VICTORY_RELAY` as in q15, with no
 - the relay line's waits for fetches;
 - "waited for flights" (forced landings show as "a refresh over a kept
   landing" and as waits for title memory read);
+- the "page-mapping copies for the GPU only" line, and the M line with
+  `VICTORY_DSTORAGE_LOG`;
 - the frame times by phase.
 
 Look at the picture where the title reads results back (exposure,
-reflections).
+reflections) and at streamed textures (tiled heap).

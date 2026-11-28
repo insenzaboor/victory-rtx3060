@@ -339,8 +339,11 @@ These are missed optimizations elsewhere:
 10. **`map_alias` changes the CPU's mappings.** The console's page-mapping
     copies change only the GPU's page tables: 589,597 remaps in q15, each an
     unmap and a map under the address-space lock. A GPU-side table (the
-    per-page model in `av-pagetile`) could stand in for the CPU's views. That
-    work is not here.
+    per-page model in `av-pagetile`) could stand in for the CPU's views.
+    `VICTORY_PAGE_MAP_GPU_ONLY=1` (off by default) now keeps the views of
+    copies into memory the CPU cannot reach in the books alone, as
+    `VICTORY_SOFT_VIEWS=copies` keeps all of them
+    ([landing-deferred.md](landing-deferred.md#victory_page_map_gpu_only1)).
 
 ## The policy
 
