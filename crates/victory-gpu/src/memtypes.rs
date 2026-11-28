@@ -477,7 +477,38 @@ fn reservations() -> std::sync::RwLockReadGuard<'static, Map> {
 
 /// Whether reservations are recorded.
 fn recording() -> bool {
-    set() || wc_back_on()
+    set() || wc_back_on() || later_landings() || page_map_gpu_only_asked()
+}
+
+/// `VICTORY_PAGE_MAP_GPU_ONLY` (the runtime's page-mapping copies) needs to
+/// know where the CPU has no access ([`cpu_cannot_reach`]).
+fn page_map_gpu_only_asked() -> bool {
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        let named = std::env::var("VICTORY_AB").is_ok_and(|v| v.split(',').any(|s| s.trim() == "VICTORY_PAGE_MAP_GPU_ONLY"));
+        named || std::env::var("VICTORY_PAGE_MAP_GPU_ONLY").is_ok_and(|v| v.trim() == "1")
+    })
+}
+
+/// Whether all of `[at, at + len)` lies in one recorded reservation whose
+/// CPU half is no access (`PAGE_NOACCESS`, or none): on the console the
+/// title's CPU can neither read nor write there, whatever is mapped. The
+/// target of the GPU's page-mapping copies is such memory (`0x801`).
+pub fn cpu_cannot_reach(at: usize, len: usize) -> bool {
+    holding(&reservations(), (at, at.saturating_add(len)))
+        .is_some_and(|(_, r)| matches!(class_of_protect(r.protect), Class::NoAccess | Class::GpuOnly))
+}
+
+/// `VICTORY_LAND_DEFERRED` (`crate::landdefer`) needs to know where the GPU
+/// does not cache: there what shaders write lands at once.
+#[cfg(windows)]
+fn later_landings() -> bool {
+    crate::landdefer::asked()
+}
+
+#[cfg(not(windows))]
+fn later_landings() -> bool {
+    false
 }
 
 #[cfg(windows)]
@@ -605,6 +636,20 @@ fn holding(map: &Map, (from, to): (usize, usize)) -> Option<(usize, Reserved)> {
     }
     let (&base, &r) = map.range(..to).next_back()?;
     (base <= from && base.checked_add(r.len).is_some_and(|end| to <= end)).then_some((base, r))
+}
+
+/// Whether any of `[from, to)` lies in a recorded reservation of memory the
+/// GPU does not cache (`PAGE_GRAPHICS_NOCACHE` with GPU write access): what
+/// the GPU writes there the CPU may see with no write-back and no fence.
+pub(crate) fn gpu_uncached_in(from: usize, to: usize) -> bool {
+    if from >= to {
+        return false;
+    }
+    reservations()
+        .range(..to)
+        .rev()
+        .take_while(|(base, r)| base.saturating_add(r.len) > from)
+        .any(|(_, r)| class_of_protect(r.protect) == Class::GpuUncached)
 }
 
 /// Whether `[from, to)` lies wholly in one recorded write-combined
@@ -1359,5 +1404,31 @@ mod tests {
         assert_eq!(map.len(), 2);
         assert!(holding(&map, (usize::MAX - 8, usize::MAX)).is_none());
         assert!(holding(&map, (9 * MIB, 11 * MIB)).is_none(), "across two");
+    }
+
+    /// Where the GPU does not cache, and where the CPU cannot reach, by the
+    /// map (`VICTORY_LAND_DEFERRED`, `VICTORY_PAGE_MAP_GPU_ONLY`): q15's
+    /// 64 KiB of GPU-uncached memory, and the page-mapping copies' target.
+    #[test]
+    fn gpu_uncached_and_cpu_unreachable_memory_is_known_by_the_map() {
+        const BASE: usize = 0x7f_1000_0000;
+        {
+            let mut map = RESERVATIONS.write().unwrap();
+            record(&mut map, BASE, Reserved { len: 0x1_0000, protect: 0x42404, committed: true });
+            record(&mut map, BASE + 0x10_0000, Reserved { len: 0x10_0000, protect: 0x2404, committed: true });
+            record(&mut map, BASE + 0x100_0000, Reserved { len: 0x100_0000, protect: 0x801, committed: false });
+        }
+        assert!(gpu_uncached_in(BASE, BASE + 4));
+        assert!(gpu_uncached_in(BASE - 4, BASE + 1), "a part of it");
+        assert!(!gpu_uncached_in(BASE + 0x1_0000, BASE + 0x2_0000), "after it");
+        assert!(!gpu_uncached_in(BASE + 0x10_0000, BASE + 0x20_0000), "write-combined is cached by the GPU");
+        assert!(gpu_uncached_in(BASE, BASE + 0x20_0000), "over both");
+        assert!(cpu_cannot_reach(BASE + 0x100_0000, 0x1_0000));
+        assert!(!cpu_cannot_reach(BASE + 0x1ff_0000, 0x2_0000), "past its end");
+        assert!(!cpu_cannot_reach(BASE + 0x10_0000, 0x1_0000), "the CPU writes write-combined memory");
+        let mut map = RESERVATIONS.write().unwrap();
+        for at in [BASE, BASE + 0x10_0000, BASE + 0x100_0000] {
+            map.remove(&at);
+        }
     }
 }

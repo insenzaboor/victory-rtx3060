@@ -77,6 +77,8 @@ mod port_journal;
 #[cfg(windows)]
 mod land;
 #[cfg(windows)]
+mod landdefer;
+#[cfg(windows)]
 mod landnot;
 pub mod list;
 pub mod object;
@@ -157,7 +159,8 @@ pub use memtypes::{title_memory_released, title_memory_reserved};
 pub use inplace::{title_memory_freeing, title_memory_section, title_memory_section_gone, title_memory_view};
 #[cfg(windows)]
 pub use watch::{
-    kernel_writing, title_memory_allocated, title_memory_freed, title_memory_reading, title_memory_remapped,
+    kernel_writing, lazy_views_allowed, title_memory_allocated, title_memory_freed, title_memory_lazy, title_memory_reading,
+    title_memory_remapped,
     title_memory_remapping, title_memory_splitting, title_memory_unmapping, title_memory_written,
     writing as kernel_will_write,
 };

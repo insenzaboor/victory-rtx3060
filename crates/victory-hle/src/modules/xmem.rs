@@ -490,6 +490,14 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
         title_allocated_coded(Origin::XMemAllocHeap, user as usize, size, attributes);
+        // Memory the GPU does not cache (command buffers, fence write-back)
+        // is known as such to the GPU side: what shaders write there lands
+        // at once (`VICTORY_LAND_DEFERRED`). Recorded only when asked for.
+        if let Some((protect, true)) = victory_gpu::memtypes::xalloc_protection(victory_gpu::memtypes::xalloc_memory_type(attributes))
+            && victory_gpu::memtypes::class_of_protect(protect) == victory_gpu::memtypes::Class::GpuUncached
+        {
+            victory_gpu::memtypes::title_memory_reserved(user as usize, size, protect, true);
+        }
         user.cast()
     }
 }
@@ -508,6 +516,11 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        if let Some((protect, true)) = victory_gpu::memtypes::xalloc_protection(victory_gpu::memtypes::xalloc_memory_type(attributes))
+            && victory_gpu::memtypes::class_of_protect(protect) == victory_gpu::memtypes::Class::GpuUncached
+        {
+            victory_gpu::memtypes::title_memory_released(user as usize);
+        }
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
@@ -688,6 +701,11 @@ struct Physical {
     /// Pages mapped at their home ([`Section::home`]), by address: no view,
     /// only this note (`VICTORY_PORT_DRIVER`).
     homed: BTreeMap<usize, (usize, Slice)>,
+    /// Pages in `views` that the CPU does not show yet: a page-mapping copy
+    /// put them there for the GPU only ([`gpu_only`]). A placeholder stands
+    /// there; the view is made when something touches the page
+    /// ([`lazy_fault`], [`lazy_touch`]) or another call maps over it.
+    lazy: std::collections::BTreeSet<usize>,
 }
 
 impl Physical {
@@ -1773,6 +1791,11 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let _costed = Costed::begin(None);
     let _busy = Busy::begin();
     let mut physical = physical();
+    // The GPU's page tables only, where the CPU cannot reach (`VICTORY_PAGE_MAP_GPU_ONLY`).
+    if gpu_only_over(to, len) {
+        let _changing = victory_gpu::title_memory_remapping();
+        return map_alias_gpu_only(&mut physical, to, from, len);
+    }
     // Every page of `to` a view of its own that shows what `from` shows
     // already: nothing to change (an unmap and a map a page, each waiting
     // for the process's address-space lock, ~1 ms a page in the world).
@@ -1801,6 +1824,225 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
         }
     }
     true
+}
+
+// ------------------------------------------- page-mapping copies, GPU only
+
+/// `VICTORY_PAGE_MAP_GPU_ONLY=1` (off by default; a `VICTORY_AB` switch in
+/// diagnostics builds): the GPU's page-mapping copies (`CopyPageMappings`)
+/// into memory the console's CPU cannot reach change what our GPU side
+/// sees of the pages (the in-place records, the page tiles, the copies,
+/// which are told as for any mapping) and not the CPU's address space. The
+/// CPU's view of such a page is made only when something touches it: a
+/// fault of the title's or of our own copies ([`lazy_fault`]), or the
+/// kernel about to read or write it ([`lazy_touch`]). On the console these
+/// copies write only the GPU's page tables; the CPU's half of the
+/// destination's protection is no access, so the title cannot observe the
+/// difference.
+fn gpu_only() -> bool {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(on) = victory_gpu::switched("VICTORY_PAGE_MAP_GPU_ONLY") {
+        return on && gpu_only_allowed();
+    }
+    static ON: LazyLock<bool> = LazyLock::new(|| {
+        let asked = std::env::var("VICTORY_PAGE_MAP_GPU_ONLY").is_ok_and(|v| v.trim() == "1");
+        if asked && !gpu_only_allowed() {
+            tracing::warn!(
+                "VICTORY_PAGE_MAP_GPU_ONLY=1 needs our own copies of title memory (VICTORY_SAFE_COPY), landings through \
+                 our own views (VICTORY_LAND_BESIDE) and no in-place card memory (VICTORY_INPLACE, VICTORY_UMA_DRIVER): off"
+            );
+        } else if asked {
+            tracing::warn!(
+                "VICTORY_PAGE_MAP_GPU_ONLY=1: page-mapping copies into memory the CPU cannot reach change only the GPU \
+                 side's view of the pages; the CPU's view of a page is made when something touches it"
+            );
+        }
+        asked && gpu_only_allowed()
+    });
+    *ON
+}
+
+fn gpu_only_allowed() -> bool {
+    victory_gpu::lazy_views_allowed() && !ANY_HOME.load(Ordering::Acquire)
+}
+
+/// Whether a page-mapping copy to `[to, to + len)` goes to the GPU side
+/// only: the switch, whole pages, and memory reserved with no CPU access
+/// (`victory_gpu::memtypes::cpu_cannot_reach`).
+fn gpu_only_over(to: usize, len: usize) -> bool {
+    gpu_only() && to % PAGE == 0 && len % PAGE == 0 && len > 0 && victory_gpu::memtypes::cpu_cannot_reach(to, len) && !in_home(to, len)
+}
+
+/// [`map_alias`] for the GPU side only; with [`PHYSICAL`] and the change of
+/// mapping held.
+fn map_alias_gpu_only(physical: &mut Physical, to: usize, from: usize, len: usize) -> bool {
+    for k in (0..len).step_by(PAGE) {
+        let at = to + k;
+        let slice = match from {
+            0 => None,
+            from => match physical.slice_at(from + k) {
+                Some(slice) => Some(slice),
+                None => return false,
+            },
+        };
+        if let Some(s) = &slice
+            && same_alias()
+            && physical.shows_alone(at, s)
+        {
+            ALIASES_SAME.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
+        ALIASES_DONE.fetch_add(1, Ordering::Relaxed);
+        GPU_ONLY[0].fetch_add(1, Ordering::Relaxed);
+        if physical.lazy.contains(&at) {
+            // Never shown on the CPU: an unmap and a map left out.
+            forget_lazy(physical, at, PAGE);
+            GPU_ONLY[1].fetch_add(1, Ordering::Relaxed);
+        } else {
+            // What the CPU shows there goes, so that nothing reads the old
+            // page at this address (one system call, of the two).
+            unmap(physical, at, PAGE);
+        }
+        let Some(slice) = slice else {
+            continue;
+        };
+        // As `map` tells it, without the system calls.
+        shown_mut().note(at, PAGE, &slice);
+        victory_gpu::title_memory_remapped(at, PAGE);
+        victory_gpu::title_memory_view(at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
+        physical.views.insert(at, (PAGE, slice));
+        physical.lazy.insert(at);
+    }
+    lazy_hooks();
+    true
+}
+
+/// The lazy pages in `[base, base + len)` are forgotten as an unmap would
+/// forget them, with no system call (the placeholder stays).
+fn forget_lazy(physical: &mut Physical, base: usize, len: usize) {
+    let pages: Vec<usize> = physical.lazy.range(base..base.saturating_add(len)).copied().collect();
+    for at in pages {
+        physical.lazy.remove(&at);
+        if let Some((size, slice)) = physical.views.remove(&at) {
+            shown_mut().forget(at, size, &slice);
+            victory_gpu::title_memory_unmapping(at, size);
+        }
+    }
+}
+
+/// Why a lazy page's view was made.
+#[derive(Clone, Copy)]
+enum Made {
+    Fault = 2,
+    Kernel = 3,
+}
+
+/// Makes the CPU's views of the lazy pages in `[base, base + len)`, as `map`
+/// makes a view (the GPU side was told when the page was put there).
+/// Whether all of them are shown now.
+fn realize(physical: &mut Physical, base: usize, len: usize, why: Made) -> bool {
+    let first = base / PAGE * PAGE;
+    let pages: Vec<usize> = physical.lazy.range(first..base.saturating_add(len)).copied().collect();
+    let mut ok = true;
+    for at in pages {
+        let Some((PAGE, slice)) = physical.views.get(&at).cloned() else {
+            physical.lazy.remove(&at);
+            continue;
+        };
+        // As `map`: a placeholder of the page's own is used as it is.
+        let own = physical.holes.remove(&at) == Some(PAGE) && lean();
+        if show(at, PAGE, &slice, own) {
+            physical.lazy.remove(&at);
+            GPU_ONLY[why as usize].fetch_add(1, Ordering::Relaxed);
+        } else {
+            ok = false;
+        }
+    }
+    ok
+}
+
+/// The exception handler (`victory_gpu`): an access violation at `at`.
+/// Whether it was a lazy page, now shown. [`PHYSICAL`] is only tried for a
+/// while: the faulting thread may hold it, or something its holder waits
+/// for (the fault then goes on as before, and is counted).
+fn lazy_fault(at: usize) -> bool {
+    if LAZY_PAGES.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    let tried = std::time::Instant::now();
+    loop {
+        if let Ok(mut physical) = PHYSICAL.try_lock() {
+            let page = at / PAGE * PAGE;
+            let lazy = physical.lazy.contains(&page);
+            let shown = lazy && realize(&mut physical, page, PAGE, Made::Fault);
+            LAZY_PAGES.store(physical.lazy.len() as u64, Ordering::Relaxed);
+            return shown;
+        }
+        if tried.elapsed() > std::time::Duration::from_millis(20) {
+            GPU_ONLY[5].fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+        std::thread::yield_now();
+    }
+}
+
+/// The kernel is about to touch `[at, at + len)`: lazy pages there are shown.
+fn lazy_touch(at: usize, len: usize) {
+    if LAZY_PAGES.load(Ordering::Relaxed) == 0 || len == 0 {
+        return;
+    }
+    // (Tried for a while, as in `lazy_fault`: the caller may hold it.)
+    let tried = std::time::Instant::now();
+    let mut physical = loop {
+        if let Ok(physical) = PHYSICAL.try_lock() {
+            break physical;
+        }
+        if tried.elapsed() > std::time::Duration::from_millis(20) {
+            GPU_ONLY[5].fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        std::thread::yield_now();
+    };
+    if physical.lazy.range(at / PAGE * PAGE..at.saturating_add(len)).next().is_some() {
+        realize(&mut physical, at, len, Made::Kernel);
+    }
+    LAZY_PAGES.store(physical.lazy.len() as u64, Ordering::Relaxed);
+}
+
+/// Hands the GPU side [`lazy_fault`] and [`lazy_touch`], once; notes how
+/// many pages are lazy.
+fn lazy_hooks() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| victory_gpu::title_memory_lazy(lazy_fault, lazy_touch));
+    LAZY_PAGES.store(PHYSICAL.try_lock().map_or(1, |p| p.lazy.len().max(1)) as u64, Ordering::Relaxed);
+}
+
+/// Lazy pages (about; 0 only when none is): looked at without the lock.
+static LAZY_PAGES: AtomicU64 = AtomicU64::new(0);
+
+/// Since the start: pages a page-mapping copy put for the GPU only; of them
+/// over a page that was lazy already (an unmap and a map left out); views
+/// made later on a fault, for the kernel; lazy pages another mapping call
+/// mapped over; faults (or kernel touches) that could not have the lock.
+pub(crate) static GPU_ONLY: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// For the streaming log: what [`gpu_only`] did since the start.
+pub fn gpu_only_line() -> Option<String> {
+    let s: Vec<u64> = GPU_ONLY.iter().map(|c| c.load(Ordering::Relaxed)).collect();
+    (s[0] > 0).then(|| {
+        format!(
+            "page-mapping copies for the GPU only (VICTORY_PAGE_MAP_GPU_ONLY): {} pages, {} of them over a page never shown \
+             (an unmap and a map left out); CPU views made later: {} on a fault, {} for the kernel, {} mapped over by another \
+             call; {} faults found the lock taken; {} pages lazy now",
+            s[0],
+            s[1],
+            s[2],
+            s[3],
+            s[4],
+            s[5],
+            LAZY_PAGES.load(Ordering::Relaxed)
+        )
+    })
 }
 
 /// Whether a page-mapping copy that would show at a page what it shows
@@ -1838,6 +2080,16 @@ pub fn map_aliases(ranges: &[(u64, u64, u64)]) -> bool {
         .collect();
     if pages.iter().any(|p| p.0 % PAGE != 0 || p.1.is_some_and(|from| from % PAGE != 0)) {
         return ranges.iter().all(|&(to, from, len)| map_alias(to, from, len));
+    }
+    // The GPU's page tables only, where the CPU cannot reach
+    // (`VICTORY_PAGE_MAP_GPU_ONLY`): all of it, or none of it, as before.
+    if ranges.iter().all(|&(to, _, len)| gpu_only_over(to as usize, len as usize)) {
+        let _busy = Busy::begin();
+        let mut physical = physical();
+        let _changing = victory_gpu::title_memory_remapping();
+        return ranges
+            .iter()
+            .fold(true, |ok, &(to, from, len)| map_alias_gpu_only(&mut physical, to as usize, from as usize, len as usize) && ok);
     }
     let mut ok = true;
     let mut at = 0;
@@ -2054,6 +2306,17 @@ impl Op {
 /// With [`PHYSICAL`] and the change of mapping (`title_memory_remapping`)
 /// held.
 fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
+    // Pages left for the GPU only (`VICTORY_PAGE_MAP_GPU_ONLY`): never
+    // shown on the CPU, they are forgotten with no system call; what follows
+    // then maps over their placeholder.
+    if !physical.lazy.is_empty() {
+        for op in &ops {
+            if physical.lazy.contains(&op.at) {
+                forget_lazy(physical, op.at, PAGE);
+                GPU_ONLY[4].fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
     // Pages of a home (`VICTORY_PORT_DRIVER`): noted, no system calls.
     let mut home_ok = true;
     if ANY_HOME.load(Ordering::Acquire) {
@@ -2243,6 +2506,9 @@ mod pool {
 /// Maps `slice` and the slices after it over `[base, base + len)`, which
 /// must lie in one placeholder.
 fn map(physical: &mut Physical, base: usize, len: usize, slice: Slice) -> bool {
+    if !physical.lazy.is_empty() {
+        forget_lazy(physical, base, len);
+    }
     // In a home (`VICTORY_PORT_DRIVER`): no placeholder there, no view.
     if in_home(base, len) {
         return map_home(physical, base, len, slice);
@@ -2395,6 +2661,11 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
     // starting inside would run backwards (which `BTreeMap` panics on).
     if len == 0 {
         return;
+    }
+    // Pages left for the GPU only (`VICTORY_PAGE_MAP_GPU_ONLY`): never shown
+    // on the CPU, they go with no system call.
+    if !physical.lazy.is_empty() {
+        forget_lazy(physical, base, len);
     }
     if !physical.homed.is_empty() {
         unmap_home(physical, base, len);
@@ -2993,6 +3264,76 @@ mod tests {
         assert!(!map_alias(b as u64, at(a, 1) as u64, PAGE as u64));
         assert_eq!(XMemFreePhysicalPages(3, pages.as_ptr()), 1);
         assert_eq!(XMemIsToolsMemAvailable(), 0);
+    }
+
+    /// `VICTORY_PAGE_MAP_GPU_ONLY`: a page-mapping copy for the GPU only
+    /// leaves a placeholder on the CPU; a remap or an unmap over it makes no
+    /// view; a kernel touch or a fault makes the view of the page the GPU
+    /// side was told of; mapping calls of the old kind over it find it as
+    /// they always did.
+    #[test]
+    fn gpu_only_copies_leave_the_cpu_view_to_be_made_later() {
+        let mut pages = [0usize; 2];
+        let mut n = 2;
+        assert_eq!(XMemAllocatePhysicalPages(0, &mut n, pages.as_mut_ptr()), 1);
+        let reserve = || XMemVirtualAlloc(std::ptr::null_mut(), 2 * PAGE, MEM_RESERVE | PAGES_64K, 0, PAGE_READWRITE);
+        let (a, b) = (reserve(), reserve());
+        assert!(!a.is_null() && !b.is_null());
+        let (a, b) = (a as usize, b as usize);
+        assert_eq!(XMemMapPhysicalPages(a as *mut c_void, 2, pages.as_ptr()), a as *mut c_void);
+        // SAFETY: both pages are mapped read-write.
+        unsafe {
+            (a as *mut u8).write(1);
+            ((a + PAGE) as *mut u8).write(2);
+        }
+        let lazy = |at: usize| physical().lazy.contains(&at);
+        let done = |i: usize| GPU_ONLY[i].load(Ordering::Relaxed);
+        // For the GPU only: no view on the CPU, the GPU side's record of it.
+        assert!(map_alias_gpu_only(&mut physical(), b, a + PAGE, PAGE));
+        assert_eq!(query(b as *mut c_void).host.State, MEM_RESERVE);
+        assert!(lazy(b));
+        {
+            let physical = physical();
+            let (shown, source) = (physical.slice_at(b).unwrap(), physical.slice_at(a + PAGE).unwrap());
+            assert!(Arc::ptr_eq(&shown.section, &source.section) && shown.index == source.index);
+        }
+        // Again over it, to the other page: nothing on the CPU either.
+        let over = done(1);
+        assert!(map_alias_gpu_only(&mut physical(), b, a, PAGE));
+        assert_eq!(done(1), over + 1, "an unmap and a map left out");
+        assert_eq!(query(b as *mut c_void).host.State, MEM_RESERVE);
+        // The kernel is about to touch it: the view of what it shows now.
+        lazy_touch(b, 16);
+        assert!(!lazy(b));
+        // SAFETY: mapped read-write now.
+        assert_eq!(unsafe { (b as *const u8).read() }, 1);
+        // Shown: a copy for the GPU only takes the CPU's view away first.
+        assert!(map_alias_gpu_only(&mut physical(), b, a + PAGE, PAGE));
+        assert_eq!(query(b as *mut c_void).host.State, MEM_RESERVE);
+        // A fault there makes the view.
+        assert!(lazy_fault(b + 100));
+        // SAFETY: mapped read-write now.
+        assert_eq!(unsafe { (b as *const u8).read() }, 2);
+        assert!(!lazy_fault(b + 100), "shown already: not ours");
+        // A lazy page under a mapping call of the old kind: mapped as ever.
+        assert!(map_alias_gpu_only(&mut physical(), b, 0, PAGE));
+        assert!(map_alias_gpu_only(&mut physical(), b, a, PAGE));
+        assert!(lazy(b));
+        assert!(map_alias(b as u64, (a + PAGE) as u64, PAGE as u64));
+        assert!(!lazy(b));
+        // SAFETY: mapped read-write.
+        assert_eq!(unsafe { (b as *const u8).read() }, 2);
+        // And an unmap of a lazy page makes no call and leaves a placeholder.
+        assert!(map_alias_gpu_only(&mut physical(), b, a, PAGE));
+        assert!(map_alias(b as u64, 0, PAGE as u64));
+        assert!(!lazy(b));
+        assert_eq!(query(b as *mut c_void).host.State, MEM_RESERVE);
+        assert!(physical().slice_at(b).is_none());
+        assert!(map_alias(b as u64, a as u64, PAGE as u64));
+        // SAFETY: mapped read-write.
+        assert_eq!(unsafe { (b as *const u8).read() }, 1);
+        assert!(map_alias(b as u64, 0, PAGE as u64));
+        assert_eq!(XMemFreePhysicalPages(2, pages.as_ptr()), 1);
     }
 
     /// A thread that reads a mapped page in place, as the GPU side reads a
