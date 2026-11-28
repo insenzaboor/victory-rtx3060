@@ -625,6 +625,28 @@ impl Layout {
             .min(self.size)
     }
 
+    /// For a linear layout, where subresource `mip` of array slice `slice`
+    /// already lies as rows a host copy can take as they are: its byte
+    /// offset, row pitch and depth-slice pitch. Its rows are 256-byte
+    /// aligned, as a host buffer-to-texture copy wants them, so the copy
+    /// needs no detile pass (only a check that the host's pitch is the
+    /// same, and for a copy straight out of title memory, that the offset
+    /// is 512-byte aligned). `None` for tiled layouts.
+    pub fn linear_rows(&self, mip: u32, slice: u32) -> Option<(u64, usize, usize)> {
+        let m = self.mips.get(mip as usize)?;
+        if self.desc.swizzle != Swizzle::LINEAR || slice >= self.slices {
+            return None;
+        }
+        let three_d = self.desc.dimension == Dimension::Tex3d;
+        if three_d && slice != 0 {
+            return None;
+        }
+        let row = m.pitch as usize * self.desc.element_bytes as usize;
+        // A linear 3D texture's depth slices each hold the whole chain.
+        let depth = if three_d { self.slice_size as usize } else { row * m.rows as usize };
+        Some((u64::from(slice) * self.slice_size + m.offset, row, depth))
+    }
+
     /// Copies one subresource out of tiled memory (the whole texture,
     /// [`Layout::size`] bytes, or the [`Layout::bytes_from`] of the mip)
     /// into linear rows: mip `mip` of array slice
@@ -839,6 +861,68 @@ pub fn format(dxgi: u32) -> Option<Format> {
         block,
         stencil,
     })
+}
+
+/// `D3D12_RESOURCE_FLAGS` bits the console's choice of swizzle mode reads.
+pub const ALLOW_RENDER_TARGET: u32 = 1;
+pub const ALLOW_DEPTH_STENCIL: u32 = 2;
+pub const ALLOW_UNORDERED_ACCESS: u32 = 4;
+/// The console's `ALLOW_DCC` resource flag.
+pub const ALLOW_DCC: u32 = 0x40_0000;
+
+/// The swizzle mode the console picks for a texture whose description
+/// leaves it open (layout field 0, or 2 for a reserved resource), as its
+/// layout library suggests it on Series S (checked against the library
+/// over sizes 1 to 16384, every element size, mips, arrays, samples and
+/// flags; see `tests/xg_corpus.rs`): 1D is linear; depth targets take
+/// `64KB_Z_X`. Otherwise:
+///
+/// - placed: render targets `64KB_R_X`; unordered-access-only 2D
+///   textures `4KB_S_X` while mip 0 fits 64 KiB single-sampled, else
+///   `64KB_R_X`; the rest (3D UAVs too) `4KB_S`;
+/// - reserved: `64KB_D`, except render targets that allow DCC
+///   (`64KB_R_X`).
+///
+/// `dxgi` is the format's number; formats without a layout count as small.
+pub fn suggested_swizzle(
+    dimension: Dimension,
+    dxgi: u32,
+    width: u32,
+    height: u32,
+    samples: u32,
+    flags: u32,
+    reserved: bool,
+) -> Swizzle {
+    if dimension == Dimension::Tex1d {
+        return Swizzle::LINEAR;
+    }
+    if flags & ALLOW_DEPTH_STENCIL != 0 {
+        return Swizzle::SW_64KB_Z_X;
+    }
+    let target = flags & ALLOW_RENDER_TARGET != 0;
+    if reserved {
+        return if target && flags & ALLOW_DCC != 0 {
+            Swizzle::SW_64KB_R_X
+        } else {
+            Swizzle::SW_64KB_D
+        };
+    }
+    if target {
+        return Swizzle::SW_64KB_R_X;
+    }
+    if dimension == Dimension::Tex2d && flags & ALLOW_UNORDERED_ACCESS != 0 {
+        let bytes = format(dxgi).map_or(0, |f| {
+            // 32-bit depth with 8-bit stencil counts as its 8-byte format.
+            let each = if (19..=22).contains(&dxgi) { 8 } else { f.bytes };
+            u64::from(width.div_ceil(f.block)) * u64::from(height.div_ceil(f.block)) * u64::from(each)
+        });
+        return if samples > 1 || bytes > 64 << 10 {
+            Swizzle::SW_64KB_R_X
+        } else {
+            Swizzle::SW_4KB_S_X
+        };
+    }
+    Swizzle::SW_4KB_S
 }
 
 /// A texture as the console allocates it: a D3D12-style description with
@@ -1359,6 +1443,65 @@ mod tests {
         // Slices each hold their chain: the whole texture.
         let l = Layout::new(&Desc { depth: 2, block: 4, ..desc(1024, 1024, 9, 8, Swizzle::SW_4KB_S) }).unwrap();
         assert_eq!(l.bytes_from(4), l.size);
+    }
+
+    /// Linear subresources are rows as they lie: the offset, row and depth
+    /// pitch `linear_rows` gives place every element where `offset` does.
+    #[test]
+    fn linear_rows_are_where_the_elements_are() {
+        for d in [
+            desc(30, 20, 5, 4, Swizzle::LINEAR),
+            Desc { depth: 3, ..desc(17, 9, 5, 2, Swizzle::LINEAR) },
+            Desc { dimension: Dimension::Tex3d, depth: 5, ..desc(9, 7, 3, 4, Swizzle::LINEAR) },
+            Desc { block: 4, ..desc(100, 60, 6, 16, Swizzle::LINEAR) },
+        ] {
+            let l = Layout::new(&d).unwrap();
+            let slices = if d.dimension == Dimension::Tex3d { 1 } else { l.slices };
+            for slice in 0..slices {
+                for (mip, m) in (0..).zip(&l.mips) {
+                    let (at, row, depth) = l.linear_rows(mip, slice).unwrap();
+                    assert_eq!(row % 256, 0);
+                    for z in 0..m.depth {
+                        for y in 0..m.height {
+                            for x in 0..m.width {
+                                let expected = at + (z as usize * depth + y as usize * row + x as usize * n(&d)) as u64;
+                                assert_eq!(l.offset(mip, x, y, slice + z), Ok(expected), "{d:?} {mip} {x},{y},{z}");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let tiled = Layout::new(&desc(64, 64, 1, 4, Swizzle::SW_4KB_S)).unwrap();
+        assert_eq!(tiled.linear_rows(0, 0), None);
+        fn n(d: &Desc) -> usize {
+            d.element_bytes as usize
+        }
+    }
+
+    /// The console's picks, as its layout library gives them (spot checks
+    /// of `tests/xg_corpus.rs`'s sweep).
+    #[test]
+    fn suggested_modes_follow_the_use() {
+        use Dimension::{Tex1d, Tex2d, Tex3d};
+        let pick = |dim, format, w, h, samples, flags, reserved| suggested_swizzle(dim, format, w, h, samples, flags, reserved);
+        assert_eq!(pick(Tex2d, 98, 256, 256, 1, 0, false), Swizzle::SW_4KB_S);
+        assert_eq!(pick(Tex3d, 28, 64, 64, 1, ALLOW_UNORDERED_ACCESS, false), Swizzle::SW_4KB_S);
+        assert_eq!(pick(Tex1d, 28, 4096, 1, 1, ALLOW_RENDER_TARGET, false), Swizzle::LINEAR);
+        assert_eq!(pick(Tex2d, 28, 1920, 1080, 1, ALLOW_RENDER_TARGET, false), Swizzle::SW_64KB_R_X);
+        assert_eq!(pick(Tex3d, 28, 64, 64, 1, ALLOW_RENDER_TARGET, false), Swizzle::SW_64KB_R_X);
+        assert_eq!(pick(Tex2d, 45, 1920, 1080, 4, ALLOW_DEPTH_STENCIL | ALLOW_RENDER_TARGET, false), Swizzle::SW_64KB_Z_X);
+        // Unordered access alone: 4 KiB XOR while mip 0 fits 64 KiB.
+        assert_eq!(pick(Tex2d, 28, 128, 128, 1, ALLOW_UNORDERED_ACCESS, false), Swizzle::SW_4KB_S_X);
+        assert_eq!(pick(Tex2d, 28, 128, 129, 1, ALLOW_UNORDERED_ACCESS, false), Swizzle::SW_64KB_R_X);
+        assert_eq!(pick(Tex2d, 98, 256, 256, 1, ALLOW_UNORDERED_ACCESS, false), Swizzle::SW_4KB_S_X);
+        assert_eq!(pick(Tex2d, 98, 260, 256, 1, ALLOW_UNORDERED_ACCESS, false), Swizzle::SW_64KB_R_X);
+        assert_eq!(pick(Tex2d, 28, 16, 16, 2, ALLOW_UNORDERED_ACCESS, false), Swizzle::SW_64KB_R_X);
+        // Reserved.
+        assert_eq!(pick(Tex2d, 28, 1920, 1080, 1, ALLOW_RENDER_TARGET, true), Swizzle::SW_64KB_D);
+        assert_eq!(pick(Tex3d, 28, 64, 64, 1, 0, true), Swizzle::SW_64KB_D);
+        assert_eq!(pick(Tex2d, 28, 64, 64, 1, ALLOW_RENDER_TARGET | ALLOW_DCC, true), Swizzle::SW_64KB_R_X);
+        assert_eq!(pick(Tex2d, 40, 64, 64, 1, ALLOW_DEPTH_STENCIL, true), Swizzle::SW_64KB_Z_X);
     }
 
     #[test]
