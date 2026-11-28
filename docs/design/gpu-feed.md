@@ -190,7 +190,7 @@ is frame time.
 | 7 | `VICTORY_HEAPS_EARLY=1`: the heaps' records begun as the lock is taken | 1.4 ms a frame (q15) to 7-10 ms (q16, q17) | Low to medium (see its doc comment). Already built; A/B it. | exists |
 | 8 | INPLACE=1 runs only: fills of upload memory under flights' writes done on the card | 7-9 ms a frame of flight waits, and part of the 9-20 ms of settles | Medium. `card_steps` has to take a copy that writes what it reads. | design only |
 | 9 | Split "noting what is in the air" and the recycling after the send onto a helper | About 1-2 ms a frame | Low gain. | not worth it now |
-| 10 | Tell the title from the relay earlier (read-backs before telling) | Rarely on the frame's chain | The read-backs must land before a fence moves. | no |
+| 10 | Tell the title from the relay earlier (read-backs before telling) | Rarely on the frame's chain | The read-backs must land before a fence moves, but per the platform contract only before one with a write-back of the GPU's L2 ahead of it (`memory-types.md`, "The coherency contract"); `VICTORY_COHERENCY=1` counts how many have none | no (measure first) |
 
 ### The arithmetic of "fed like the console"
 
