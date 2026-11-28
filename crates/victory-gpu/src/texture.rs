@@ -2090,8 +2090,10 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         );
         return None;
     };
-    if layout.desc.swizzle.xor() {
-        once!(?desc, "texture contents in an XOR mode not uploaded");
+    // The pipe and bank XOR modes are detiled as Series S lays them out;
+    // MSAA (and `4KB_R_X`, which the console refuses) have no addressing.
+    if !layout.addressable() {
+        once!(?desc, "texture contents in a layout without addressing (MSAA) not uploaded");
         return None;
     }
     let host = host()?;
