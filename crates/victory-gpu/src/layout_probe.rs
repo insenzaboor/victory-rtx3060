@@ -22,6 +22,12 @@
 //! - **Who writes.** Per region kind, the bytes the CPU wrote that a refresh
 //!   copied to the card, against the bytes shaders wrote that were landed
 //!   back in title memory.
+//! - **By memory type.** The same traffic again by the memory type the title
+//!   reserved the pages with (`crate::memtypes::Class`, from the
+//!   `XMemVirtualAlloc` protection), views of physical pages apart; D3D12.X
+//!   resources at an address by the type of their address; and a verdict line
+//!   with the landed bytes `VICTORY_MEM_TYPES` would leave on the card
+//!   (`docs/design/memory-types.md`).
 //!
 //! Cost: one relaxed load of a cached flag when off. When on, atomic adds
 //! (descriptor uses on per-thread stripes, since five recording threads
@@ -32,7 +38,8 @@
 use std::cell::Cell;
 use std::sync::OnceLock;
 use std::sync::atomic::{
-    AtomicBool, AtomicPtr, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed,
+    AtomicBool, AtomicPtr, AtomicU8, AtomicU16, AtomicU32, AtomicU64, AtomicUsize,
+    Ordering::Relaxed,
 };
 
 /// 0 not asked yet, 1 off, 2 on.
@@ -264,7 +271,7 @@ pub fn share_of(slot: usize) -> Share {
     match slot {
         REMAPPED_VIEWS => Share::Neither,
         3 => Share::Section,
-        _ if Region::from_code(slot as u8).placeable() => Share::Owned,
+        _ if Region::from_code(slot as u16).placeable() => Share::Owned,
         _ => Share::Neither,
     }
 }
@@ -282,7 +289,7 @@ fn shares(v: &[u64]) -> [u64; 3] {
 }
 
 impl Region {
-    fn from_code(code: u8) -> Region {
+    fn from_code(code: u16) -> Region {
         match code & CLASS_MASK {
             1 => Region::PrivateCommitted,
             2 => Region::PrivateReserved,
@@ -474,7 +481,15 @@ const REMAP_LEN: usize = REMAPS * 4;
 /// placeable regions.
 const FREES: usize = REMAP_COUNTS + REMAP_LEN;
 const FREES_LEN: usize = 3;
-const COUNTERS: usize = FREES + FREES_LEN;
+/// Traffic by the memory type a page was reserved with, and whether it is a
+/// view of physical pages: `(view * 16 + class) * TF + field`.
+const TYPE_TRAFFIC: usize = FREES + FREES_LEN;
+const TYPE_SLOTS: usize = 2 * 16;
+const TYPE_TRAFFIC_LEN: usize = TYPE_SLOTS * TF;
+/// D3D12.X resources at an address, by the memory type there: count, bytes.
+const AT_TYPES: usize = TYPE_TRAFFIC + TYPE_TRAFFIC_LEN;
+const AT_TYPES_LEN: usize = 16 * 2;
+const COUNTERS: usize = AT_TYPES + AT_TYPES_LEN;
 /// Descriptor uses by origin and record kind, summed over the stripes.
 const DESC_USES: usize = COUNTERS;
 const USES: usize = SLOT_ORIGINS * RECORD_KINDS;
@@ -503,15 +518,30 @@ const CHUNK_SHIFT: u32 = 32;
 const ADDRESS_BITS: u32 = 47;
 const CHUNKS: usize = 1 << (ADDRESS_BITS - CHUNK_SHIFT);
 const PER_CHUNK: usize = 1 << (CHUNK_SHIFT - PAGE_SHIFT);
-/// A page's byte: the region kind, and whether a GPU resource or a shadow
+/// A page's bits: the region kind, and whether a GPU resource or a shadow
 /// ever lay in it.
-const CLASS_MASK: u8 = 0x0f;
-const GPU: u8 = 0x10;
+const CLASS_MASK: u16 = 0x0f;
+const GPU: u16 = 0x10;
 /// The page was remapped after the GPU bit was set.
-const REMAPPED: u8 = 0x20;
+const REMAPPED: u16 = 0x20;
+/// The memory type the title reserved the page with
+/// ([`crate::memtypes::Class`]), from bit 8.
+const TYPE_SHIFT: u32 = 8;
+const TYPE_MASK: u16 = 0x0f << TYPE_SHIFT;
 
-/// The traffic slot of a page's byte.
-fn slot_of_page(byte: u8) -> usize {
+/// The memory type of a page's bits.
+fn class_of_page(bits: u16) -> crate::memtypes::Class {
+    crate::memtypes::Class::from_code(((bits & TYPE_MASK) >> TYPE_SHIFT) as u8)
+}
+
+/// The slot by memory type of a page's bits (see [`TYPE_TRAFFIC`]).
+fn type_slot_of_page(bits: u16) -> usize {
+    let view = Region::from_code(bits) == Region::PhysicalViews;
+    usize::from(view) * 16 + class_of_page(bits) as usize
+}
+
+/// The traffic slot of a page's bits.
+fn slot_of_page(byte: u16) -> usize {
     match Region::from_code(byte) {
         Region::PhysicalViews if byte & REMAPPED != 0 => REMAPPED_VIEWS,
         region => region as usize,
@@ -522,9 +552,9 @@ fn slot_of_page(byte: u8) -> usize {
 pub(crate) struct Probe {
     counters: [AtomicU64; COUNTERS],
     uses: [Stripe; STRIPES],
-    /// By 4 GiB of address space: a byte per 64 KiB page, made when a page
+    /// By 4 GiB of address space: 16 bits per 64 KiB page, made when a page
     /// in it is first noted.
-    pages: OnceLock<Box<[AtomicPtr<AtomicU8>]>>,
+    pages: OnceLock<Box<[AtomicPtr<AtomicU16>]>>,
     /// By slot: what our API last wrote there ([`fingerprint`]).
     written: OnceLock<Box<[AtomicU32]>>,
     /// By slot origin and slot: whether a draw read such a slot.
@@ -550,7 +580,7 @@ impl Probe {
 
     // The page directory.
 
-    fn chunks(&self) -> &[AtomicPtr<AtomicU8>] {
+    fn chunks(&self) -> &[AtomicPtr<AtomicU16>] {
         self.pages.get_or_init(|| {
             (0..CHUNKS)
                 .map(|_| AtomicPtr::new(std::ptr::null_mut()))
@@ -559,7 +589,7 @@ impl Probe {
     }
 
     /// The bytes of the 4 GiB chunk `chunk`, made if `make`.
-    fn chunk(&self, chunk: usize, make: bool) -> Option<&[AtomicU8]> {
+    fn chunk(&self, chunk: usize, make: bool) -> Option<&[AtomicU16]> {
         let chunks = if make {
             self.chunks()
         } else {
@@ -571,8 +601,8 @@ impl Probe {
             if !make {
                 return None;
             }
-            let fresh: Box<[AtomicU8]> = (0..PER_CHUNK).map(|_| AtomicU8::new(0)).collect();
-            let fresh = Box::into_raw(fresh).cast::<AtomicU8>();
+            let fresh: Box<[AtomicU16]> = (0..PER_CHUNK).map(|_| AtomicU16::new(0)).collect();
+            let fresh = Box::into_raw(fresh).cast::<AtomicU16>();
             at = match slot.compare_exchange(
                 std::ptr::null_mut(),
                 fresh,
@@ -594,7 +624,7 @@ impl Probe {
     }
 
     /// The pages of `[at, at + len)` (at least the first), each with `f`.
-    fn each_page(&self, at: usize, len: usize, make: bool, mut f: impl FnMut(&AtomicU8)) {
+    fn each_page(&self, at: usize, len: usize, make: bool, mut f: impl FnMut(&AtomicU16)) {
         let first = at >> PAGE_SHIFT;
         let last = at.saturating_add(len.max(1) - 1) >> PAGE_SHIFT;
         let mut page = first;
@@ -612,7 +642,7 @@ impl Probe {
 
     /// The byte of the page that holds `at`; 0 if none was noted. Takes no
     /// lock and makes nothing.
-    fn page(&self, at: usize) -> u8 {
+    fn page(&self, at: usize) -> u16 {
         if at >> ADDRESS_BITS != 0 {
             return 0;
         }
@@ -628,7 +658,7 @@ impl Probe {
     fn mark_region(&self, at: usize, len: usize, region: Region, replace: bool) {
         self.each_page(at, len, true, |b| {
             let _ = b.fetch_update(Relaxed, Relaxed, |old| {
-                (replace || old & CLASS_MASK == 0).then_some(old & !CLASS_MASK | region as u8)
+                (replace || old & CLASS_MASK == 0).then_some(old & !CLASS_MASK | region as u16)
             });
         });
     }
@@ -676,10 +706,28 @@ impl Probe {
     // Traffic.
 
     pub(crate) fn traffic(&self, at: usize, field: T, n: u64) {
+        let bits = self.page(at);
+        self.add(TRAFFIC + slot_of_page(bits) * TF + field as usize, n);
         self.add(
-            TRAFFIC + slot_of_page(self.page(at)) * TF + field as usize,
+            TYPE_TRAFFIC + type_slot_of_page(bits) * TF + field as usize,
             n,
         );
+    }
+
+    /// The title reserved `[at, at + len)` as `class`.
+    fn mark_type(&self, at: usize, len: usize, class: crate::memtypes::Class) {
+        let bits = (class as u16) << TYPE_SHIFT;
+        self.each_page(at, len, true, |b| {
+            let _ = b.fetch_update(Relaxed, Relaxed, |old| Some(old & !TYPE_MASK | bits));
+        });
+    }
+
+    /// A D3D12.X resource of `len` bytes was made at `at`: counted by the
+    /// memory type there.
+    fn at_typed(&self, at: usize, len: u64) {
+        let class = class_of_page(self.page(at)) as usize;
+        self.add(AT_TYPES + class * 2, 1);
+        self.add(AT_TYPES + class * 2 + 1, len);
     }
 
     pub(crate) fn remapped(&self, call: Remap, at: usize, len: usize, unmap: bool) {
@@ -795,6 +843,9 @@ pub fn title_allocated(origin: Origin, at: usize, len: usize, protect: u32) {
     }
     PROBE.allocated(origin, at, len as u64, mem_type_of_protect(protect), false);
     PROBE.gpu_bits(gpu_bits_of_protect(protect), len as u64);
+    if at != 0 {
+        PROBE.mark_type(at, len, crate::memtypes::class_of_protect(protect));
+    }
 }
 
 /// The runtime gave the title `len` bytes at `at` (0: none yet) with
@@ -822,6 +873,9 @@ pub(crate) fn gpu_allocated(
         return;
     }
     PROBE.allocated(origin, at, len, mem_type_of_heap(kind, cpu_pages), ours);
+    if at != 0 && origin == Origin::AtAddress {
+        PROBE.at_typed(at, len);
+    }
     if at != 0 && origin != Origin::DescriptorHeap {
         PROBE.mark_gpu(at, len as usize);
     }
@@ -842,8 +896,11 @@ pub(crate) fn shadow_in_place(at: u64, len: u64) {
     if !on() {
         return;
     }
-    let slot = slot_of_page(PROBE.page(at as usize));
+    let bits = PROBE.page(at as usize);
+    let slot = slot_of_page(bits);
     PROBE.counters[TRAFFIC + slot * TF + T::ShadowMade as usize].fetch_sub(len, Relaxed);
+    let slot = type_slot_of_page(bits);
+    PROBE.counters[TYPE_TRAFFIC + slot * TF + T::ShadowMade as usize].fetch_sub(len, Relaxed);
     PROBE.traffic(at as usize, T::InPlace, len);
 }
 
@@ -1175,6 +1232,23 @@ fn allocation_lines(v: &[u64], all: bool) -> Vec<String> {
             out.push(format!("  XALLOC memory-type codes: {}", codes.join(", ")));
         }
     }
+    let at_types: Vec<String> = (0..crate::memtypes::CLASSES)
+        .filter(|&c| v[AT_TYPES + c * 2] > 0)
+        .map(|c| {
+            format!(
+                "{} {}x {}",
+                crate::memtypes::CLASS_NAMES[c],
+                v[AT_TYPES + c * 2],
+                mb(v[AT_TYPES + c * 2 + 1])
+            )
+        })
+        .collect();
+    if !at_types.is_empty() {
+        out.push(format!(
+            "  D3D12.X resources at an address, by the memory type their address was reserved with: {}",
+            at_types.join(", ")
+        ));
+    }
     let bits: Vec<String> = (0..256)
         .filter(|&b| v[GPU_BITS + b * 2] > 0)
         .map(|b| {
@@ -1224,6 +1298,7 @@ pub(crate) fn traffic_lines(v: &[u64], frames: u64) -> Vec<String> {
             mb(t(r, T::InPlace))
         ));
     }
+    out.extend(type_traffic_lines(v, frames));
     let [owned, section, neither] = shares(v);
     let moved = owned + section + neither;
     if moved > 0 {
@@ -1239,6 +1314,67 @@ pub(crate) fn traffic_lines(v: &[u64], frames: u64) -> Vec<String> {
         ));
     }
     out
+}
+
+/// The name of a slot by memory type.
+fn type_slot_name(slot: usize) -> String {
+    format!(
+        "{}, {}",
+        crate::memtypes::CLASS_NAMES[slot % 16],
+        if slot >= 16 {
+            "views of physical pages"
+        } else {
+            "not in views"
+        }
+    )
+}
+
+/// Per memory type the title reserved the pages with (`VICTORY_MEM_TYPES`
+/// acts by it): what was refreshed and landed there.
+pub(crate) fn type_traffic_lines(v: &[u64], frames: u64) -> Vec<String> {
+    let t = |s: usize, f: T| v[TYPE_TRAFFIC + s * TF + f as usize];
+    let mut out = Vec::new();
+    for s in (0..TYPE_SLOTS).filter(|s| s % 16 < crate::memtypes::CLASSES) {
+        if (0..TF).all(|f| v[TYPE_TRAFFIC + s * TF + f] == 0) {
+            continue;
+        }
+        let refreshed = t(s, T::RefreshWatched) + t(s, T::RefreshWhole);
+        out.push(format!(
+            "traffic by memory type, {}: CPU-written bytes refreshed {} ({} a frame) in {} refreshes; write faults {}; GPU-written bytes landed {} ({} a frame) in {} pieces; texture bytes read {} ({} a frame); shadows made {}",
+            type_slot_name(s),
+            mb(refreshed),
+            mb(refreshed / frames),
+            t(s, T::Refreshes),
+            t(s, T::Faults),
+            mb(t(s, T::Landed)),
+            mb(t(s, T::Landed) / frames),
+            t(s, T::Lands),
+            mb(t(s, T::TextureRead)),
+            mb(t(s, T::TextureRead) / frames),
+            mb(t(s, T::ShadowMade))
+        ));
+    }
+    out
+}
+
+/// Landed bytes, all and in the slots `VICTORY_MEM_TYPES` leaves on the
+/// card at levels 1 and 2 (write-combined, GPU-only, GPU read-only outside
+/// views; level 2: write-combined views too), and refreshed bytes of
+/// GPU-only memory outside views, which it leaves out.
+fn type_shares(v: &[u64]) -> [u64; 4] {
+    use crate::memtypes::Class;
+    let t = |s: usize, f: T| v[TYPE_TRAFFIC + s * TF + f as usize];
+    let landed: u64 = (0..TYPE_SLOTS).map(|s| t(s, T::Landed)).sum();
+    let private = [Class::WriteCombined, Class::GpuOnly, Class::GpuReadOnly];
+    let one: u64 = private.iter().map(|&c| t(c as usize, T::Landed)).sum();
+    let two = one + t(16 + Class::WriteCombined as usize, T::Landed);
+    let gpu = Class::GpuOnly as usize;
+    [
+        landed,
+        one,
+        two,
+        t(gpu, T::RefreshWatched) + t(gpu, T::RefreshWhole),
+    ]
 }
 
 fn remap_lines(v: &[u64], seconds: f64) -> Vec<String> {
@@ -1310,9 +1446,24 @@ pub(crate) fn verdict_lines(v: &[u64]) -> Vec<String> {
             percent(neither, moved)
         )
     };
+    let [landed, one, two, gpu_refreshed] = type_shares(v);
+    let types = if landed == 0 && gpu_refreshed == 0 {
+        "nothing landed yet".to_owned()
+    } else {
+        format!(
+            "of {} landed, {} ({}) lies in memory level 1 leaves on the card, {} ({}) at level 2; GPU-only memory refreshed {}",
+            mb(landed),
+            mb(one),
+            percent(one, landed),
+            mb(two),
+            percent(two, landed),
+            mb(gpu_refreshed)
+        )
+    };
     vec![
         format!("verdict, item 2 (descriptors with a host index): {item2}"),
         format!("verdict, item 3 (owned allocator): {item3}"),
+        format!("verdict, memory types (VICTORY_MEM_TYPES): {types}"),
     ]
 }
 
@@ -1676,5 +1827,70 @@ mod tests {
         assert!(text.contains("GPU bits: 0x1800: 1x 300.0 MB"), "{text}");
         assert!(text.contains("verdict, item 2"), "{text}");
         assert!(text.contains("no shadow traffic yet"), "{text}");
+        assert!(
+            text.contains("memory types (VICTORY_MEM_TYPES): nothing landed yet"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn traffic_is_split_by_the_memory_type_the_title_reserved() {
+        use crate::memtypes::{Class, class_of_protect};
+        let p = Probe::new();
+        let (wc, coherent, views) = (0xb_0000_0000usize, 0xb_1000_0000usize, 0xb_2000_0000usize);
+        for (at, protect, origin) in [
+            (wc, 0x2404, Origin::VirtualCommit),
+            (coherent, 0x22004, Origin::VirtualCommit),
+            (views, 0x2404, Origin::Placeholder),
+        ] {
+            p.allocated(origin, at, 16 << 20, mem_type_of_protect(protect), false);
+            p.mark_type(at, 16 << 20, class_of_protect(protect));
+        }
+        assert_eq!(class_of_page(p.page(wc + 5)), Class::WriteCombined);
+        assert_eq!(
+            p.region(wc),
+            Region::PrivateCommitted,
+            "the region kind stays"
+        );
+        assert_eq!(class_of_page(p.page(coherent)), Class::Coherent);
+        assert_eq!(
+            type_slot_of_page(p.page(views)),
+            16 + Class::WriteCombined as usize
+        );
+        p.traffic(wc, T::Landed, 3000);
+        p.traffic(wc, T::Lands, 1);
+        p.traffic(coherent, T::Landed, 1000);
+        p.traffic(coherent, T::RefreshWatched, 500);
+        p.traffic(views + 65536, T::Landed, 4000);
+        p.at_typed(views, 1 << 20);
+        p.at_typed(0xc_0000_0000, 4096);
+        let v = p.snapshot();
+        let landed = |slot: usize| v[TYPE_TRAFFIC + slot * TF + T::Landed as usize];
+        assert_eq!(landed(Class::WriteCombined as usize), 3000);
+        assert_eq!(landed(16 + Class::WriteCombined as usize), 4000);
+        assert_eq!(landed(Class::Coherent as usize), 1000);
+        assert_eq!(
+            v[traffic_at(Region::PrivateCommitted, T::Landed)],
+            4000,
+            "the region split is as before"
+        );
+        assert_eq!(type_shares(&v), [8000, 3000, 7000, 0]);
+        let text = traffic_lines(&v, 1).join("\n");
+        assert!(text.contains("traffic by memory type, write-combined, not in views: CPU-written bytes refreshed 0.0 MB"), "{text}");
+        assert!(
+            text.contains("traffic by memory type, write-combined, views of physical pages:"),
+            "{text}"
+        );
+        assert!(
+            text.contains("traffic by memory type, cached, coherent, not in views:"),
+            "{text}"
+        );
+        let text = allocation_lines(&v, true).join("\n");
+        assert!(
+            text.contains("D3D12.X resources at an address, by the memory type their address was reserved with: unknown 1x 0.0 MB, write-combined 1x 1.0 MB"),
+            "{text}"
+        );
+        let verdict = verdict_lines(&v).join("\n");
+        assert!(verdict.contains("of 0.0 MB landed, 0.0 MB (37.50 %) lies in memory level 1 leaves on the card, 0.0 MB (87.50 %) at level 2"), "{verdict}");
     }
 }

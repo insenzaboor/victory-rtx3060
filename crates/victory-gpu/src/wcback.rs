@@ -29,21 +29,15 @@
 //! Its `VICTORY_SKIP_WC_COMPARE`, which also leaves such copies out of the
 //! compare, lost a device in one run and is not taken here.
 //!
-//! The reservations are recorded only while the switch is set; in the in-run
-//! A/B (`VICTORY_AB`, diagnostics builds) it must be set as well, and the A/B
-//! then turns the skipping on and off.
+//! The reservations are recorded (`crate::memtypes`, which `VICTORY_MEM_TYPES`
+//! builds on) only while the switch or `VICTORY_MEM_TYPES` is set; in the
+//! in-run A/B (`VICTORY_AB`, diagnostics builds) it must be set as well, and
+//! the A/B then turns the skipping on and off. `VICTORY_MEM_TYPES` leaves such
+//! ranges undeclared before they get here; what it still declares (short
+//! ranges, pages the CPU wrote lately) this switch may still skip.
 
-use std::collections::BTreeMap;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
-
-/// The console protection's write-combined bit.
-const WRITE_COMBINED: u32 = 0x400;
-
-/// `XMemVirtualAlloc` reservations at addresses of the runtime's choice:
-/// base, then length and the protection the title asked for (before the
-/// runtime drops the console bits).
-static RESERVATIONS: Mutex<BTreeMap<usize, (usize, u32)>> = Mutex::new(BTreeMap::new());
 
 /// Whether the experiment is on (`VICTORY_SKIP_WC_BACK=1`).
 pub(crate) fn on() -> bool {
@@ -68,50 +62,6 @@ fn keep() -> usize {
     *KEEP.get_or_init(|| std::env::var("VICTORY_SKIP_WC_KEEP").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
 }
 
-/// The runtime reserved `[at, at + len)` for the title with the console
-/// protection `protect`. A reservation recorded before over any of it is
-/// gone (the system gave the addresses again).
-pub fn title_memory_reserved(at: usize, len: usize, protect: u32) {
-    if !on() || at == 0 || len == 0 {
-        return;
-    }
-    let mut map = RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner());
-    record(&mut map, at, len, protect);
-}
-
-/// The title released the reservation at `at`.
-pub fn title_memory_released(at: usize) {
-    if !on() {
-        return;
-    }
-    RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()).remove(&at);
-}
-
-fn record(map: &mut BTreeMap<usize, (usize, u32)>, at: usize, len: usize, protect: u32) {
-    let end = at.saturating_add(len);
-    let stale: Vec<usize> = map
-        .range(..end)
-        .rev()
-        .take_while(|(base, (n, _))| base.saturating_add(*n) > at)
-        .map(|(&base, _)| base)
-        .collect();
-    for base in stale {
-        map.remove(&base);
-    }
-    map.insert(at, (len, protect));
-}
-
-/// Whether `[from, to)` lies wholly in one recorded write-combined
-/// reservation.
-fn in_wc(map: &BTreeMap<usize, (usize, u32)>, (from, to): (usize, usize)) -> bool {
-    // Seeking from the exclusive end also finds a reservation beginning
-    // inside the range.
-    from < to
-        && map.range(..to).next_back().is_some_and(|(&base, &(len, protect))| {
-            base <= from && protect & WRITE_COMBINED != 0 && base.checked_add(len).is_some_and(|end| to <= end)
-        })
-}
-
 /// Pieces left on the card, and their bytes.
 static SKIPPED: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 
@@ -126,7 +76,7 @@ pub(crate) fn skips(declared: (usize, usize)) -> bool {
     if crate::ab::pick("VICTORY_SKIP_WC_BACK") == Some(false) {
         return false;
     }
-    in_wc(&RESERVATIONS.lock().unwrap_or_else(|e| e.into_inner()), declared)
+    crate::memtypes::wholly_wc(declared)
 }
 
 /// A piece of `bytes` was left on the card ([`skips`]).
@@ -135,55 +85,5 @@ pub(crate) fn skipped(bytes: u64) {
     let b = SKIPPED[1].fetch_add(bytes, Relaxed) + bytes;
     if n.is_power_of_two() {
         tracing::info!("VICTORY_SKIP_WC_BACK: {n} pieces ({} MB) of write-combining memory left on the card so far", b >> 20);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const MIB: usize = 1 << 20;
-
-    #[test]
-    fn a_write_in_the_ordinary_half_of_a_card_window_still_comes_back() {
-        let window = 8 * MIB;
-        let middle = window + 2 * MIB;
-        let mut map = BTreeMap::new();
-        record(&mut map, window, 2 * MIB, 0x404);
-        record(&mut map, middle, 2 * MIB, 0x04);
-        assert!(in_wc(&map, (middle - 65536, middle)));
-        assert!(!in_wc(&map, (middle, middle + 65536)));
-        assert!(!in_wc(&map, (middle - 65536, middle + 65536)));
-    }
-
-    #[test]
-    fn a_declaration_must_fit_one_known_reservation() {
-        let mut map = BTreeMap::new();
-        record(&mut map, 0x10000, 0x10000, 0x404);
-        record(&mut map, 0x20000, 0x10000, 0x404);
-        map.insert(usize::MAX - 8, (16, 0x404));
-        assert!(in_wc(&map, (0x10000, 0x20000)));
-        assert!(in_wc(&map, (0x20000, 0x30000)));
-        assert!(!in_wc(&map, (0x1ffff, 0x20001)));
-        assert!(!in_wc(&map, (0x30000, 0x30001)));
-        assert!(!in_wc(&map, (0x10000, 0x10000)));
-        assert!(!in_wc(&map, (usize::MAX - 8, 1)));
-        assert!(!in_wc(&map, (usize::MAX - 8, usize::MAX)));
-    }
-
-    #[test]
-    fn a_reservation_over_old_ones_replaces_them() {
-        let mut map = BTreeMap::new();
-        record(&mut map, 4 * MIB, 4 * MIB, 0x404);
-        record(&mut map, 9 * MIB, MIB, 0x404);
-        // Freed unseen; the system hands out [3, 10) MiB as ordinary memory.
-        record(&mut map, 3 * MIB, 7 * MIB, 0x04);
-        assert_eq!(map.len(), 1);
-        assert!(!in_wc(&map, (5 * MIB, 5 * MIB + 4096)));
-        assert!(!in_wc(&map, (9 * MIB, 9 * MIB + 4096)));
-        // Next to it, untouched.
-        record(&mut map, 10 * MIB, MIB, 0x404);
-        assert_eq!(map.len(), 2);
-        assert!(in_wc(&map, (10 * MIB, 11 * MIB)));
     }
 }
