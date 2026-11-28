@@ -3,7 +3,10 @@
 Status: plan. Stage 0 (the probes) is built; stages 1 to 3 are not. Driver
 heaps for in-place memory (`VICTORY_UMA_DRIVER`) are built, off by default.
 Stage 2b for NVIDIA is decided on paper (run q15) and not built: [Stage 2b:
-physical pages in place](#stage-2b-physical-pages-in-place).
+physical pages in place](#stage-2b-physical-pages-in-place). Its long-term
+model, one card tile per physical page after XCL nvidia-dev, is
+[page-tiles.md](page-tiles.md); stage 1 of it is built (`VICTORY_PAGE_TILES`,
+off by default).
 Target PC for the numbers below: RTX 3060 12 GB, 32 GB RAM, Resizable BAR off,
 GTA VI at about 10 fps, bound by the CPU on the thread that prepares
 submissions, and by RAM at 22 to 25 GB.
@@ -611,7 +614,9 @@ never remapped under the GPU buys no new dirty bits. What it allows:
   of shadows were made in remapped views: the "neither" class). GPU reads
   stay in VRAM. The copies stay. Weeks of work in `shadow.rs`, `watch.rs`,
   `land.rs`, `resource.rs` and xmem. This is the candidate for the pool after
-  (b') (a stage 2c), for the scattered and remapped memory.
+  (b') (a stage 2c), for the scattered and remapped memory. Designed in
+  [page-tiles.md](page-tiles.md) with tiles shared by every view of a page
+  (not a copy per view); its stage 1, windows over views, is built.
 
 | Option | Works on Windows/D3D12/NVIDIA | Of the 58 % | RAM | Risk | Effort | Decided by |
 |---|---|---|---|---|---|---|
