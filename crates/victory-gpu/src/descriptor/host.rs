@@ -3529,6 +3529,46 @@ impl HostHeap {
         self.keep(index, kept.flatten());
     }
 
+    /// For a clear of unordered access: makes slot `index` (a dynamic one)
+    /// from `view` and returns its handle on the card, a descriptor of the
+    /// same view that the card does not see (this thread's, valid until it
+    /// makes another), and the host resource the view is of. `None` if the
+    /// host cannot make the view (the slot is then a null view), has no
+    /// such descriptor to give, or would not clear it (a buffer view left
+    /// structured: the host clears only typed and raw ones).
+    pub(crate) fn clear_view(
+        &self,
+        index: u32,
+        view: &View,
+    ) -> Option<(D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource)> {
+        if self.sampler {
+            return None;
+        }
+        // (Made beside the heap, where it stays after the copy into the slot.)
+        let Some(beside) = staged(false, 0) else {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!("no heap beside the card's to clear unordered access views from: the clear is dropped")
+            });
+            return None;
+        };
+        MADE_STRUCTURED.set(false);
+        let made = make(view, beside).flatten();
+        if made.is_none() {
+            null_for(view, beside);
+        }
+        self.put(index);
+        self.clear_twin(index);
+        self.write_stride(index, if made.is_some() { view_stride_word(view) } else { 0 });
+        self.keep(index, made.clone());
+        if MADE_STRUCTURED.get() {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| tracing::warn!(?view, "a clear of a structured buffer view, which the host does not clear: dropped"));
+            return None;
+        }
+        Some((self.gpu_handle(index), beside, made?))
+    }
+
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
     /// from this thread's descriptor of it if the recording `recording` has
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
@@ -4652,6 +4692,13 @@ fn buffer_srv(
     Some(Some(shadow.buffer.clone()))
 }
 
+thread_local! {
+    /// Whether the last unordered buffer view this thread made stayed a
+    /// structured one ([`buffer_uav`]), which the host does not clear
+    /// ([`HostHeap::clear_view`]).
+    static MADE_STRUCTURED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// An unordered access view of title buffer memory at `address` (`len`
 /// bytes) on its host copy, as [`buffer_srv`]; false if the copy cannot be
 /// written by shaders (upload memory).
@@ -4748,6 +4795,7 @@ fn buffer_uav(
         host.device
             .CreateUnorderedAccessView(&shadow.buffer, None::<&ID3D12Resource>, Some(&desc), at)
     };
+    MADE_STRUCTURED.set(stride > 0);
     if let Some(twin) = twin {
         let window = twin_window(desc.Format, first, count, stride, raw, width);
         if let Some((first, count, by)) = window {
