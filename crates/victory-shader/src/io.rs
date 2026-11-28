@@ -192,6 +192,46 @@ pub struct Io {
     pub initialized_sgprs: Option<u8>,
 }
 
+/// Whether a vertex program reads its entry `v2` only as the half that a 16-bit
+/// write into `v2` itself keeps (`v_fma_mixlo_f16 v2, ...`, `v_fma_mixhi_f16 v2,
+/// ...`). The hardware loads the primitive id into `v2` only for a program that
+/// passes it on to the pixel shader; elsewhere (the usual case, one input VGPR)
+/// `v2` holds nothing, and the compiler writes a half of it as a fresh
+/// register and masks the other half off. Such a read is no read of the
+/// primitive id, which the translation does not have: the register reads as
+/// any other undefined one (zero) instead of refusing the program (the
+/// Scarlett compiler of GDK 2610 does this for `half` outputs; the GDK shader
+/// corpus's `interpolation`).
+fn v2_only_kept_half(p: &Program) -> bool {
+    let Some(&(_, v)) = p.inputs.iter().find(|i| i.0 == Reg::V(2)) else {
+        return false;
+    };
+    let mut read = false;
+    for block in &p.blocks {
+        if block.phis.iter().any(|phi| phi.args.contains(&v)) {
+            return false;
+        }
+        for i in &block.insts {
+            if !i.reads.iter().any(|r| r.1 == v) {
+                continue;
+            }
+            read = true;
+            let half_write = matches!(i.name(), "v_fma_mixlo_f16" | "v_fma_mixhi_f16");
+            // read as the destination's old value only, not as a source
+            let as_old = i.reads.iter().filter(|r| r.1 == v).all(|r| r.0 == Reg::V(2))
+                && i.writes.iter().any(|w| w.0 == Reg::V(2));
+            let Fields::Valu(f) = &i.fields else {
+                return false;
+            };
+            let as_source = f.src.iter().any(|s| matches!(s, Operand::Vector { reg: 2, .. }));
+            if !(half_write && as_old) || as_source {
+                return false;
+            }
+        }
+    }
+    read
+}
+
 /// Raises the I/O of `p`, built from `native`'s patched code. Fails for
 /// stages whose stage data is not read and on constructs not covered yet.
 pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
@@ -211,11 +251,10 @@ pub fn raise(p: &Program, native: &NativeProgram) -> Result<Io, ShaderError> {
             (loaded, &inputs[..], &[][..])
         }
         (StageIo::Vs { inputs, outputs }, HwStage::Vs) => {
-            let mut loaded = vec![
-                (Reg::V(0), Input::VertexId),
-                (Reg::V(2), Input::PrimitiveId),
-                (Reg::V(3), Input::InstanceId),
-            ];
+            let mut loaded = vec![(Reg::V(0), Input::VertexId), (Reg::V(3), Input::InstanceId)];
+            if !v2_only_kept_half(p) {
+                loaded.push((Reg::V(2), Input::PrimitiveId));
+            }
             for i in inputs {
                 for channel in (0..4).filter(|c| i.mask >> c & 1 != 0) {
                     let input = Input::Attribute {

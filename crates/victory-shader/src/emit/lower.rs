@@ -1370,12 +1370,16 @@ pub(super) fn with_local_waves<R>(f: impl FnOnce() -> R) -> R {
     r
 }
 
-/// `VICTORY_F16_NEAREST=1`: the results of 16-bit float operations (`v_add_f16`,
-/// `v_mul_f16`, `v_cvt_f16_f32` ...) are rounded to nearest as the console rounds them
-/// ([`Lower::f16_nearest`]) instead of as the host's `f32tof16` does (toward zero on NVIDIA:
-/// the last place of a result that is not exact is then one lower than the console's).
-/// Off by default: it is exact but untried in a game run, and adds instructions to every
-/// such operation. The wave sum of 16-bit floats ([`Lower::half_sum`]) is always exact.
+/// `VICTORY_F16_NEAREST=1`: every f32-to-f16 conversion the console rounds is rounded to
+/// nearest even as the console rounds it ([`Lower::f16_nearest`], through
+/// [`Lower::f16_rounded`]) instead of as the host's `f32tof16` does (toward zero on NVIDIA:
+/// the last place of a result that is not exact is then one lower than the console's):
+/// the 16-bit ALU's results (`v_add_f16`, `v_mul_f16`, `v_fma_f16` ...), `v_cvt_f16_f32`
+/// (both of its paths), `v_fma_mixlo/hi_f16`, the packed `v_pk_*_f16`, 16-bit
+/// interpolation, and d16 buffer and image results. `v_cvt_pkrtz_f16_f32` rounds toward
+/// zero by definition, always. Off by default: it is exact but untried in a game run, and
+/// adds a dozen instructions to every such conversion. The wave sum of 16-bit floats
+/// ([`Lower::half_sum`]) is always exact. The shader cache keys on its value.
 fn f16_nearest_on() -> bool {
     #[cfg(test)]
     if let Some(on) = TEST_F16_NEAREST.get() {
@@ -1779,7 +1783,13 @@ impl<'a> Lower<'a> {
                     || reads_mask_as_data(x.st, i)
             }) || lane_constant_masks(x.st)
                 // (a branch the wave takes together asks the wave)
-                || !x.st.wide.is_empty();
+                || !x.st.wide.is_empty()
+                // LDS shared within a console wave of a group of several (one console wave's
+                // is taken below), with `VICTORY_LDS_IN_WAVE=1` ([`super::lds_in_wave`])
+                || super::lds_in_wave::on()
+                    && s.lds_dwords > 0
+                    && cs.threads.iter().product::<u32>() > if x.native.wave64 { 64 } else { 32 }
+                    && super::lds_in_wave::unbarriered(p);
             let mut wave = if x.native.wave64 { 64 } else { 32 };
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
@@ -2498,7 +2508,7 @@ impl<'a> Lower<'a> {
                     let (lo, hi) = self.exchange_halves(c, rb)?;
                     let c = self.cur;
                     let (lo, hi) = (back(self, lo), back(self, hi));
-                    match op {
+                    let joined = match op {
                         Op::AddU | Op::AddF => self.s.m.bin(c, Bin::Add, lo, hi),
                         Op::Or => self.s.m.bin(c, Bin::Or, lo, hi),
                         Op::And => self.s.m.bin(c, Bin::And, lo, hi),
@@ -2515,6 +2525,12 @@ impl<'a> Lower<'a> {
                             };
                             self.s.op(c, &format!("binary.{sfx}"), Attr::ReadNone, ty, code, &[lo, hi])
                         }
+                    };
+                    // no upper half: the lower half's result is the wave's (0 is no identity
+                    // of AND, MIN or signed MAX)
+                    match self.upper_half(c) {
+                        Some(here) => self.s.m.select(c, here, joined, lo),
+                        None => joined,
                     }
                 }
             }
@@ -4213,6 +4229,20 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, up, hi, lo)
     }
 
+    /// `f` as an f16 in the low bits as the console rounds it, to nearest even
+    /// ([`Self::f16_nearest`]), with `VICTORY_F16_NEAREST=1` ([`f16_nearest_on`]); else
+    /// the host's `f32tof16`, which may round toward zero (NVIDIA's does). Every f32-to-f16
+    /// conversion the console rounds goes through here; `v_cvt_pkrtz_f16_f32`, defined to
+    /// round toward zero, takes [`Self::f16_toward_zero`] instead.
+    fn f16_rounded(&mut self, f: V) -> V {
+        if f16_nearest_on() {
+            self.f16_nearest(f)
+        } else {
+            let i32t = self.s.t.i32;
+            self.s.op(self.cur, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
+        }
+    }
+
     /// `(a >> off[4:0]) & ((1 << width) - 1)`, sign-extended from the field's
     /// top bit when `signed`; widths from 32 on take every bit. A signed
     /// field that runs past bit 31 extends from bit 31, as the hardware
@@ -4813,7 +4843,35 @@ impl<'a> Lower<'a> {
         let hi = self.s.m.load(at, p1);
         // the slots are written again only after every thread read them
         self.group_sync(at);
+        // (a console wave with no upper half: its slot is nobody's, 0 instead)
+        let hi = match self.upper_half(at) {
+            Some(here) => {
+                let z = self.s.m.i32(0);
+                self.s.m.select(at, here, hi, z)
+            }
+            None => hi,
+        };
         Ok((lo, hi))
+    }
+
+    /// `exchange` in a group whose last console wave has no upper half (the group's size
+    /// mod 64 is 1 to 32, past 32 threads: 96 threads are a full console wave and a lower
+    /// half): in block `at`, whether this thread's console wave has one; `None` where every
+    /// console wave does. No host wave gives that half's exchange dword, which read whatever
+    /// the LDS held (the GDK shader corpus's `wave_reduce.odd`: an AND or MIN over the last
+    /// wave of a 96-thread group came out 0), so [`Self::exchange_halves`] gives 0 for it,
+    /// and a reduction the lower half's own result.
+    fn upper_half(&mut self, at: usize) -> Option<V> {
+        let group: u32 = self.s.threads?.iter().product();
+        if group <= 32 || !(1..=32).contains(&(group % 64)) {
+            return None;
+        }
+        let thread = self.console_thread();
+        let (k63, k32) = (self.s.m.i32(!63), self.s.m.i32(32));
+        let first = self.s.m.bin(at, Bin::And, thread, k63);
+        let upper = self.s.m.bin(at, Bin::Add, first, k32);
+        let n = self.s.m.i32(group);
+        Some(self.s.m.cmp(at, pred::IULT, upper, n))
     }
 
     /// The first of the two exchange dwords of this thread's console wave (made in the entry
@@ -7903,9 +7961,8 @@ impl<'a> Lower<'a> {
                 let m = self.s.m.i32(0xFFFF);
                 self.s.m.bin(c, Bin::And, x, m)
             } else {
-                let (f, i32t) = (self.as_float(x), self.s.t.i32);
-                self.s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
+                let f = self.as_float(x);
+                self.f16_rounded(f)
             });
         }
         let mut out = Vec::new();
@@ -9314,6 +9371,23 @@ impl<'a> Lower<'a> {
                     xs.push(x);
                 }
                 let mut r = self.fmad(xs[0], xs[1], xs[2]);
+                // An addend of +0 (the inline constant, as the compiler writes a product
+                // converted to a half): the console's fused sum of a zero product is +0, -0
+                // times anything included; the host may take `FMad(a, b, 0)` as the product
+                // alone, which keeps -0 (NVIDIA does: the GDK shader corpus's `halves`). A
+                // product that is not exactly zero keeps the host's result.
+                let plus_zero = matches!(v.src.get(2), Some(Operand::Const(128)))
+                    && (v.neg | v.neg_hi) >> 2 & 1 == 0;
+                if plus_zero {
+                    let z = self.s.m.f32(0);
+                    let a0 = self.s.m.cmp(c, pred::OEQ, xs[0], z);
+                    let b0 = self.s.m.cmp(c, pred::OEQ, xs[1], z);
+                    let zero_product = self.s.m.bin(c, Bin::Or, a0, b0);
+                    // (0 times NaN or infinity is NaN, which the host's result already is)
+                    let r0 = self.s.m.cmp(c, pred::OEQ, r, z);
+                    let zero_sum = self.s.m.bin(c, Bin::And, zero_product, r0);
+                    r = self.s.m.select(c, zero_sum, z, r);
+                }
                 if name == "v_fma_mix_f32" {
                     return float(self, r);
                 }
@@ -9328,9 +9402,7 @@ impl<'a> Lower<'a> {
                     Some(o) => self.i32_of(o)?,
                     None => self.s.m.i32(0),
                 };
-                let h = self
-                    .s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[r]);
+                let h = self.f16_rounded(r);
                 let (keep, h) = if name == "v_fma_mixhi_f16" {
                     let k16 = self.s.m.i32(16);
                     (0xFFFF, self.s.m.bin(c, Bin::Shl, h, k16))
@@ -9353,11 +9425,12 @@ impl<'a> Lower<'a> {
                 int(self, r)
             }
             "v_cvt_f16_f32" if v.opsel == 0 => {
-                // Rounded to nearest even (the MODE default) into the low half.
+                // Into the low half. The console rounds to nearest even (the MODE
+                // default); the host's `f32tof16` may round toward zero (NVIDIA's
+                // does), so it is nearest even only with `VICTORY_F16_NEAREST=1`
+                // ([`Self::f16_rounded`]).
                 let a = f(self, 0)?;
-                let r = self
-                    .s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[a]);
+                let r = self.f16_rounded(a);
                 let Some(Operand::Vector { reg, .. }) = v.dst else {
                     return Err("a 16-bit result outside a VGPR");
                 };
@@ -10175,12 +10248,8 @@ impl<'a> Lower<'a> {
             // The console rounds to nearest; the host's conversion may round toward zero
             // (NVIDIA's does), one step of the last place lower where the two differ.
             // shortcut: the host's conversion unless `VICTORY_F16_NEAREST=1`
-            // ([`f16_nearest_on`]), which costs a dozen instructions per result.
-            let h = if f16_nearest_on() {
-                l.f16_nearest(f)
-            } else {
-                l.s.op(l.cur, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
-            };
+            // ([`Lower::f16_rounded`]), which costs a dozen instructions per result.
+            let h = l.f16_rounded(f);
             l.write_half(inst, h, guard)
         };
         if name == "v_cvt_f16_f32" {
@@ -10502,7 +10571,7 @@ impl<'a> Lower<'a> {
             return Err("modifiers on a packed integer operation");
         }
         let c = self.cur;
-        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let f32t = self.s.t.f32;
         let mut halves = Vec::new();
         for high in [false, true] {
             let mut xs = Vec::new();
@@ -10538,8 +10607,7 @@ impl<'a> Lower<'a> {
                 if v.clamp {
                     f = self.unary(7, f);
                 }
-                self.s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
+                self.f16_rounded(f)
             } else {
                 let k16 = self.s.m.i32(16);
                 let sext = |l: &mut Self, x: V| {
@@ -10785,7 +10853,10 @@ impl<'a> Lower<'a> {
                 // src2 plus the sum of the unsigned differences |a - b| of
                 // the operands' bytes, halves or whole dwords, wrapping at 32
                 // bits. v_sad_hi_u8 adds the sum shifted to the high half;
-                // v_msad_u8 leaves out a byte whose mask byte (src1) is 0.
+                // v_msad_u8 leaves out a byte whose reference byte (src0) is 0
+                // (`msad4`'s reference: the console compiler passes it as src0).
+                // Masked on src1 before, which the GDK shader corpus's `int_bits`
+                // caught: a zero reference summed every byte's difference.
                 let (a, b, d) = (s(self, 0)?, s(self, 1)?, s(self, 2)?);
                 let (width, parts) = match name {
                     "v_sad_u16" => (16, 2),
@@ -10808,7 +10879,7 @@ impl<'a> Lower<'a> {
                     let lo = self.s.m.select(c, above, y, x);
                     let mut diff = self.s.m.bin(c, Bin::Sub, hi, lo);
                     if name == "v_msad_u8" {
-                        let masked = self.s.m.cmp(c, pred::NE, y, zero);
+                        let masked = self.s.m.cmp(c, pred::NE, x, zero);
                         diff = self.s.m.select(c, masked, diff, zero);
                     }
                     sum = self.s.m.bin(c, Bin::Add, sum, diff);
@@ -11383,10 +11454,9 @@ impl<'a> Lower<'a> {
                         None => Ok(None),
                     }
                 };
-                let to_f16 = |l: &mut Self, f: V| {
-                    let i32t = l.s.t.i32;
-                    l.s.op(l.cur, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f])
-                };
+                // (rounded to 16 bits as `VICTORY_F16_NEAREST` says, like the other f16
+                // results)
+                let to_f16 = |l: &mut Self, f: V| l.f16_rounded(f);
                 let h = 2 * attribute.channel + u8::from(attribute.high);
                 let c = self.cur;
                 if name == "v_interp_p1ll_f16" {
@@ -12399,11 +12469,11 @@ impl<'a> Lower<'a> {
                 None => self.s.m.extract(c, r, ch),
             };
             xs.push(if *d16 {
-                // shortcut: d16 results are taken as floats (rounded to
-                // nearest even); integer formats would keep 16 bits.
-                let i32t = self.s.t.i32;
-                self.s
-                    .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[x])
+                // shortcut: d16 results are taken as floats (to nearest even
+                // with `VICTORY_F16_NEAREST=1`, else as the host's conversion
+                // rounds: [`Self::f16_rounded`]); integer formats would keep
+                // 16 bits.
+                self.f16_rounded(x)
             } else {
                 self.as_int(x)
             });
@@ -12968,14 +13038,11 @@ impl<'a> Lower<'a> {
             // 16 bits of an integer view's (see the stores above).
             let integer = if typed { self.integer_view(src)? } else { None };
             let k16 = self.s.m.i32(16);
-            let i32t = self.s.t.i32;
             for k in 0..count.div_ceil(2) {
                 let mut x = None;
                 for ch in (2 * k..(2 * k + 2).min(count)).rev() {
                     let f = self.s.m.extract(c, r, ch);
-                    let mut h = self
-                        .s
-                        .op(c, "legacyF32ToF16", Attr::ReadNone, i32t, 130, &[f]);
+                    let mut h = self.f16_rounded(f);
                     if let Some((int, _)) = integer {
                         let bits = self.as_int(f);
                         let low = self.s.m.i32(0xFFFF);
