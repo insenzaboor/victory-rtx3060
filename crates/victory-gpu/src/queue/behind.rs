@@ -742,7 +742,30 @@ fn runs_most() -> usize {
 /// 0: both are).
 fn frames_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
-    *MOST.get_or_init(|| number("VICTORY_SUBMIT_FRAMES").unwrap_or(1))
+    let most = *MOST.get_or_init(|| number("VICTORY_SUBMIT_FRAMES").unwrap_or(1));
+    if submit_ahead() { most + 1 } else { most }
+}
+
+/// Whether a present may return with one frame more in the line than
+/// `VICTORY_SUBMIT_FRAMES` says (`VICTORY_SUBMIT_AHEAD=1`; off by default;
+/// `VICTORY_AB` may flip it): the title records frame N+1 while our thread
+/// still prepares frame N, and the line holds what is needed to have the
+/// card fed once our thread is faster than the title (American Victory's
+/// docs/design/gpu-feed.md).
+///
+/// Nothing the title is told comes earlier: fences and bottom-of-pipe values
+/// are set by the flights once the card has run them, as with any depth; only
+/// the title's present returns sooner. While our thread is the slower side
+/// (96% busy in American Victory's run q15) it changes little; their run q22
+/// ran with `VICTORY_SUBMIT_FRAMES=2` and the title's waits at presents went
+/// from 35 ms a frame to none.
+fn submit_ahead() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_SUBMIT_AHEAD") {
+        return on;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_AHEAD").is_some_and(|v| v == "1"))
 }
 
 fn number(name: &str) -> Option<usize> {
