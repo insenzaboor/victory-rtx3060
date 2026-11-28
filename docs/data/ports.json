@@ -1378,6 +1378,129 @@
       "switch": "VICTORY_PAGE_TILES=1 VICTORY_CARD_NO_CPU_SIDE=1",
       "effect": "Expected ~13 MB/frame less upload and up to ~2 GB RAM back",
       "issue": 106
+    },
+    {
+      "id": "uav-clear",
+      "title": "ClearUnorderedAccessView implemented (the title called it; every clear was dropped)",
+      "category": "rendering",
+      "status": "default-untested",
+      "source": "ours (GDKX D3D12.X audit)",
+      "commit": "c2023ee9c",
+      "switch": "VICTORY_UAV_CLEAR (on)",
+      "effect": "Likely cause of hair dots / water holes",
+      "issue": 107
+    },
+    {
+      "id": "d3d12x-fixes",
+      "title": "D3D12.X fixes: RTV stride 112, wait mask, 48-slot queue table with SignalX/WaitX, barrier flags, sampler heap, blocking fence wait",
+      "category": "stability",
+      "status": "default-untested",
+      "source": "ours (GDKX D3D12.X audit)",
+      "commit": "aaf002103",
+      "issue": 108
+    },
+    {
+      "id": "shader-corpus",
+      "title": "Shader corpus: 37 console shaders built with the real compiler, checked against PC on the GPU in ~8 s",
+      "category": "tooling",
+      "status": "shipped",
+      "source": "ours (GDKX)",
+      "commit": "e363c9b7a",
+      "effect": "Found 5 translator bugs (msad, partial waves, wave64 exchange, half VS outputs, -0)"
+    },
+    {
+      "id": "translator-fixes",
+      "title": "Five translator fixes found by the corpus",
+      "category": "rendering",
+      "status": "default-untested",
+      "source": "ours (GDKX shader corpus)",
+      "commit": "cdaf5463c",
+      "issue": 109
+    },
+    {
+      "id": "lds-in-wave",
+      "title": "In-wave LDS without a barrier on 32-lane hosts",
+      "category": "rendering",
+      "status": "ready",
+      "source": "ours (GDKX shader corpus)",
+      "commit": "1375f24b0",
+      "switch": "VICTORY_LDS_IN_WAVE=1",
+      "effect": "Exact on the corpus; lead for water holes",
+      "issue": 110
+    },
+    {
+      "id": "xg-tiling",
+      "title": "Texture tiling checked against the console tiling library (215k layouts): default modes and XG answers fixed",
+      "category": "rendering",
+      "status": "default-untested",
+      "source": "ours (GDKX XG corpus)",
+      "commit": "cae9509df",
+      "effect": "UAV-only textures were detiled in the wrong mode",
+      "issue": 111
+    },
+    {
+      "id": "xor-tiling",
+      "title": "XOR texture tiling modes (match XG on 64,595 mips)",
+      "category": "rendering",
+      "status": "default-untested",
+      "source": "ours (GDKX XG corpus)",
+      "commit": "3f585e1ff",
+      "effect": "XOR-tiled textures were not uploaded at all",
+      "issue": 112
+    },
+    {
+      "id": "coherency",
+      "title": "Console coherency rules: memory decode fixes and contract-safe cuts",
+      "category": "memory",
+      "status": "ready",
+      "source": "ours (GDKX memory docs)",
+      "commit": "e3722dc5c",
+      "switch": "VICTORY_COHERENCY=1",
+      "effect": "An uncached buffer was treated as write-combined",
+      "issue": 113
+    },
+    {
+      "id": "land-deferred",
+      "title": "GPU writes land at the next write-back point, merged across flights",
+      "category": "memory",
+      "status": "ready",
+      "source": "ours (GDKX coherency contract)",
+      "commit": "7fe69e472",
+      "switch": "VICTORY_LAND_DEFERRED=1",
+      "issue": 114
+    },
+    {
+      "id": "page-map-gpu-only",
+      "title": "Page-mapping copies change only the GPU side (no CPU remaps)",
+      "category": "memory",
+      "status": "ready",
+      "source": "ours (GDKX coherency contract)",
+      "commit": "6d2a65b6c",
+      "switch": "VICTORY_PAGE_MAP_GPU_ONLY=1",
+      "effect": "q15 did 589,597 CPU remaps",
+      "issue": 115
+    },
+    {
+      "id": "bvh-input-skip",
+      "title": "Ray-tracing input dispatches skipped while the BVH builder is off",
+      "category": "performance",
+      "status": "ready",
+      "source": "ScarlettPort #399 idea, VI-BR-PORT",
+      "commit": "c2c56e57c",
+      "switch": "VICTORY_BVH_INPUT_SKIP=1",
+      "effect": "3060: 126 -> 74 ms (ScarlettPort)",
+      "issue": 116
+    },
+    {
+      "id": "lod-cuts",
+      "title": "LOD and culling overrides (Hydra)",
+      "category": "performance",
+      "status": "ready",
+      "source": "ToLIManl/VIctory-Hydra",
+      "commit": "c573c5234",
+      "switch": "VICTORY_LOD_SCALE / VICTORY_SMALL_CULL / VICTORY_VEHICLE_LOD_BIAS",
+      "effect": "Hydra 3060: 4,069 -> 2,674 draws, 17.4 -> 21.7 fps",
+      "issue": 117
     }
   ]
 }
