@@ -1787,6 +1787,15 @@ extern "system" fn set_pipeline(this: This, pipeline: This) {
 extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size: u64) {
     // Whether it writes the GPU's cache back (a point the CPU may count on).
     crate::coherency::list_sync(flags, address, size);
+    // The landings kept until a write-back (`crate::landdefer`): this
+    // list asks for one.
+    #[cfg(windows)]
+    if crate::landdefer::asked()
+        && crate::coherency::of_sync(flags, address, size) != crate::coherency::Writeback::None
+        && let Some(list) = host_list(this)
+    {
+        list.note_write_back();
+    }
     #[cfg(windows)]
     {
         with_state(this, |_, state| state.synced());
@@ -2408,6 +2417,20 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
     let _ = (this, count);
 }
 
+/// A bottom-of-pipe value write with `flush` flags that write the GPU's L2
+/// back: the list asks for a write-back (`crate::landdefer`).
+fn value_flush(this: This, flush: u32) {
+    #[cfg(windows)]
+    if crate::landdefer::asked()
+        && crate::coherency::of_flush(flush) != crate::coherency::Writeback::None
+        && let Some(list) = host_list(this)
+    {
+        list.note_write_back();
+    }
+    #[cfg(not(windows))]
+    let _ = (this, flush);
+}
+
 /// The bottom-of-pipe value writes `(address, value, flush, flags)`, 32 and
 /// 64 bits: done when the list has run, as the GPU would. Flag 1 writes the
 /// GPU timestamp instead (64-bit form), flag 2 the system timestamp. The
@@ -2415,6 +2438,7 @@ extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
 /// (`crate::coherency`, counted).
 extern "system" fn write32(this: This, address: u64, value: u32, flush: u32, _flags: u32) {
     crate::coherency::value_write(flush);
+    value_flush(this, flush);
     defer_write(this, address, Written::Value(u64::from(value)), 4);
     value_written(this, address, u64::from(value));
 }
@@ -2428,6 +2452,7 @@ extern "system" fn write64(this: This, address: u64, value: u64, flush: u32, fla
     };
     if matches!(what, Written::Value(_)) {
         crate::coherency::value_write(flush);
+        value_flush(this, flush);
     }
     defer_write(this, address, what, 8);
     if let Written::Value(value) = what {

@@ -424,6 +424,9 @@ run in, not exact. Read "tells without" against the flights a frame:
 - If every tell has one, the relay's order is already as late as the contract
   allows.
 
+Built behind `VICTORY_LAND_DEFERRED=1` (off by default):
+[landing-deferred.md](landing-deferred.md).
+
 ## Measuring
 
 With `VICTORY_PROBE_LAYOUT=1`, the probe keeps a type for every 64 KiB page:

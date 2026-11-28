@@ -146,6 +146,11 @@ written before the host exists, so it cannot use the first.
   sent.
 - **Shader-written ranges.** Pending ranges are never refreshed (`update`
   skips them), so no direct write races a shader of a flight.
+- **Kept landings** (`VICTORY_LAND_DEFERRED`). A kept piece's ranges stay
+  pending until it lands. As a backstop, a direct write also cuts its runs
+  around the kept pieces of its copy (`landdefer::kept_runs`) and sends
+  those parts instead. A refresh of another copy over a kept piece waits for
+  it to land first (`kept_read`). See `landing-deferred.md`, "On this base".
 
 ### With `VICTORY_CARD_NO_CPU_SIDE`
 
@@ -235,7 +240,10 @@ These are estimates, not measurements.
   - a copy without a CPU side (`VICTORY_CARD_NO_CPU_SIDE`) is written from
     title memory, and what a send in the air holds and the title's buffer
     copies are still sent;
-  - once that copy is given its CPU side, it is written from that side.
+  - once that copy is given its CPU side, it is written from that side;
+  - a refresh over a kept piece of the same copy (`VICTORY_LAND_DEFERRED`)
+    sends those bytes and leaves the shaders' bytes on the card. Once the
+    piece has landed, the same refresh writes straight in again.
 
 ## After the reboot
 

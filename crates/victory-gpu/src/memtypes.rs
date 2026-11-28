@@ -484,7 +484,19 @@ fn reservations() -> std::sync::RwLockReadGuard<'static, Map> {
 
 /// Whether reservations are recorded.
 fn recording() -> bool {
-    set()
+    set() || later_landings()
+}
+
+/// `VICTORY_LAND_DEFERRED` (`crate::landdefer`) needs to know where the GPU
+/// does not cache: there what shaders write lands at once.
+#[cfg(windows)]
+fn later_landings() -> bool {
+    crate::landdefer::asked()
+}
+
+#[cfg(not(windows))]
+fn later_landings() -> bool {
+    false
 }
 
 /// The runtime reserved `[at, at + len)` for the title with the console
@@ -602,6 +614,20 @@ fn holding(map: &Map, (from, to): (usize, usize)) -> Option<(usize, Reserved)> {
     }
     let (&base, &r) = map.range(..to).next_back()?;
     (base <= from && base.checked_add(r.len).is_some_and(|end| to <= end)).then_some((base, r))
+}
+
+/// Whether any of `[from, to)` lies in a recorded reservation of memory the
+/// GPU does not cache (`PAGE_GRAPHICS_NOCACHE` with GPU write access): what
+/// the GPU writes there the CPU may see with no write-back and no fence.
+pub(crate) fn gpu_uncached_in(from: usize, to: usize) -> bool {
+    if from >= to {
+        return false;
+    }
+    reservations()
+        .range(..to)
+        .rev()
+        .take_while(|(base, r)| base.saturating_add(r.len) > from)
+        .any(|(_, r)| class_of_protect(r.protect) == Class::GpuUncached)
 }
 
 /// Whether `[from, to)` lies wholly in one recorded write-combined
@@ -1354,5 +1380,27 @@ mod tests {
         assert_eq!(map.len(), 2);
         assert!(holding(&map, (usize::MAX - 8, usize::MAX)).is_none());
         assert!(holding(&map, (9 * MIB, 11 * MIB)).is_none(), "across two");
+    }
+
+    /// Where the GPU does not cache, by the map (`VICTORY_LAND_DEFERRED`):
+    /// q15's 64 KiB of GPU-uncached memory.
+    #[test]
+    fn gpu_uncached_memory_is_known_by_the_map() {
+        const BASE: usize = 0x7f_1000_0000;
+        {
+            let mut map = RESERVATIONS.write().unwrap();
+            record(&mut map, BASE, Reserved { len: 0x1_0000, protect: 0x42404, committed: true });
+            record(&mut map, BASE + 0x10_0000, Reserved { len: 0x10_0000, protect: 0x2404, committed: true });
+            record(&mut map, BASE + 0x100_0000, Reserved { len: 0x100_0000, protect: 0x801, committed: false });
+        }
+        assert!(gpu_uncached_in(BASE, BASE + 4));
+        assert!(gpu_uncached_in(BASE - 4, BASE + 1), "a part of it");
+        assert!(!gpu_uncached_in(BASE + 0x1_0000, BASE + 0x2_0000), "after it");
+        assert!(!gpu_uncached_in(BASE + 0x10_0000, BASE + 0x20_0000), "write-combined is cached by the GPU");
+        assert!(gpu_uncached_in(BASE, BASE + 0x20_0000), "over both");
+        let mut map = RESERVATIONS.write().unwrap();
+        for at in [BASE, BASE + 0x10_0000, BASE + 0x100_0000] {
+            map.remove(&at);
+        }
     }
 }

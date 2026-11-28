@@ -483,6 +483,14 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
         title_allocated_coded(Origin::XMemAllocHeap, user as usize, size, attributes);
+        // Memory the GPU does not cache (command buffers, fence write-back)
+        // is known as such to the GPU side: what shaders write there lands
+        // at once (`VICTORY_LAND_DEFERRED`). Recorded only when asked for.
+        if let Some((protect, true)) = victory_gpu::memtypes::xalloc_protection(victory_gpu::memtypes::xalloc_memory_type(attributes))
+            && victory_gpu::memtypes::class_of_protect(protect) == victory_gpu::memtypes::Class::GpuUncached
+        {
+            victory_gpu::memtypes::title_memory_reserved(user as usize, size, protect, true);
+        }
         user.cast()
     }
 }
@@ -501,6 +509,11 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        if let Some((protect, true)) = victory_gpu::memtypes::xalloc_protection(victory_gpu::memtypes::xalloc_memory_type(attributes))
+            && victory_gpu::memtypes::class_of_protect(protect) == victory_gpu::memtypes::Class::GpuUncached
+        {
+            victory_gpu::memtypes::title_memory_released(user as usize);
+        }
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),

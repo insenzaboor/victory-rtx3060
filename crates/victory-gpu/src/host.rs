@@ -2739,6 +2739,10 @@ struct Deferred {
     /// indirect arguments; 0 if none. It stays readable until the next
     /// clamp into it ([`HostList::indirect_state`]).
     indirect_readable: usize,
+    /// Whether the list asks for a write-back of the GPU's L2 (a pipeline
+    /// sync that writes back, a bottom-of-pipe value write that flushes it):
+    /// the landings kept until one ([`crate::landdefer`]) may be told then.
+    writes_back: bool,
 }
 
 impl Deferred {
@@ -3111,6 +3115,9 @@ struct Flight {
     /// The list of ours that ran ahead of them ([`card_steps`]).
     own: Option<card_steps::Taken>,
     texture_back_ranges: Vec<(usize, usize)>,
+    /// Whether one of its lists asks for a write-back of the GPU's L2
+    /// ([`crate::landdefer`]).
+    writes_back: bool,
 }
 
 /// One thing in the line of what waits for the card, in order.
@@ -3121,8 +3128,10 @@ enum Late {
     Run(Flight),
     /// A bottom-of-pipe write of the flight before it: address, what, bytes.
     Write(usize, crate::queue::Written, usize),
-    /// A fence (its address) signalled behind the flights before it.
-    Signal(usize, u64),
+    /// A fence (its address) signalled behind the flights before it, and
+    /// whether the signal writes the GPU's L2 back first
+    /// ([`crate::landdefer::signal_writes_back`]).
+    Signal(usize, u64, bool),
 }
 
 struct Line {
@@ -3149,6 +3158,15 @@ struct Line {
     in_hand: Vec<(usize, crate::queue::Written, usize)>,
     /// With [`card_steps`]: what the flights being landed write.
     landing: Vec<card_steps::Writer>,
+    /// With [`crate::landdefer`]: the landings kept until the coherency
+    /// point that covers them (their flights have run and been told of; what
+    /// they declared stays in `written`), taken out while a landing runs.
+    deferred: crate::landdefer::Book<std::sync::Arc<crate::shadow::Shadow>>,
+    /// The title memory of the kept pieces, by copy (`(from, to, copy)`, in
+    /// order): a refresh of another copy over them waits for them.
+    kept: Vec<(usize, usize, usize)>,
+    /// A wait for landings asks the thread that lands to land what is kept.
+    force: bool,
 }
 
 // SAFETY: D3D12 objects (free-threaded) and host lists nothing records
@@ -3165,6 +3183,9 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     landed: Vec::new(),
     in_hand: Vec::new(),
     landing: Vec::new(),
+    deferred: crate::landdefer::Book::new(),
+    kept: Vec::new(),
+    force: false,
 });
 /// Told when a flight joins [`LINE`] or it is poked.
 static LINE_MOVED: std::sync::Condvar = std::sync::Condvar::new();
@@ -3225,8 +3246,9 @@ fn flying() -> bool {
         return false;
     }
     let line = line();
-    // (With the relay: also while flights are being landed.)
-    line.settling || line.line.iter().any(|l| matches!(l, Late::Run(_)))
+    // (With the relay: also while flights are being landed, and while
+    // landings are kept: their ranges are still declared.)
+    line.settling || !line.deferred.is_empty() || line.line.iter().any(|l| matches!(l, Late::Run(_)))
 }
 
 /// With flights in the air ([`late`]): why `runs` cannot be prepared
@@ -3627,11 +3649,15 @@ pub(crate) fn late_signal(fence: usize, value: u64) -> bool {
     if !late() {
         return false;
     }
+    // (Asked once per signal: it takes what `Signal2X` said of it.)
+    let writes_back = crate::landdefer::signal_writes_back(fence, value);
     let mut line = line();
-    if line.line.is_empty() && !line.settling {
+    // Kept landings: the signal goes behind them too (it may be the tell
+    // that covers them).
+    if line.line.is_empty() && !line.settling && line.deferred.is_empty() {
         return false;
     }
-    line.line.push(Late::Signal(fence, value));
+    line.line.push(Late::Signal(fence, value, writes_back));
     LATE_STATS[14].fetch_add(1, Ordering::Relaxed);
     drop(line);
     // A signal alone (behind a settle under way) has no flight to wake
@@ -3873,6 +3899,9 @@ fn late_threads() {
             "submissions are sent to the card without a wait for each (VICTORY_LATE_WAIT=1)"
         );
         if relay() {
+            // A guard that fired wakes the thread that lands for what is
+            // kept ([`crate::landdefer`]).
+            crate::landdefer::set_wake(|| RELAY_MOVED.notify_one());
             // Without it nothing would ever land.
             if let Err(e) = std::thread::Builder::new().name("victory-relay".into()).spawn(relay_worker) {
                 fail(format_args!("no thread to land submissions sent ahead (VICTORY_RELAY=1): {e}"));
@@ -3894,6 +3923,16 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     if done(&line) {
         return;
     }
+    // Landings kept ([`crate::landdefer`]) are what waits now once nothing
+    // else is in the air: they land at once.
+    let ask = |line: &mut Line| {
+        if !line.deferred.is_empty() && !line.settling && !line.line.iter().any(|l| matches!(l, Late::Run(_))) && !line.force {
+            line.force = true;
+            crate::landdefer::count(crate::landdefer::stat::FORCED_WAIT, 1);
+            RELAY_MOVED.notify_one();
+        }
+    };
+    ask(&mut *line);
     let _stage = stages::enter(Stage::RelayWait);
     LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
     LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
@@ -3910,6 +3949,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     });
     while !done(&line) {
         line = LINE_LANDED.wait(line).unwrap_or_else(|e| e.into_inner());
+        ask(&mut *line);
     }
     drop(line);
     stood(waiting);
@@ -3961,8 +4001,30 @@ fn relay_worker() {
         let next = {
             let mut line = line();
             loop {
+                // Landings kept ([`crate::landdefer`]) that are due with
+                // nothing else to land: asked for, too old, or the switch
+                // went off. (What a guard or the kernel asked for stays
+                // asked for in the line: the next landing, of flights or
+                // not, lands everything kept.)
+                if crate::landdefer::forced() && !line.deferred.is_empty() {
+                    line.force = true;
+                }
+                let kept_due = !line.deferred.is_empty()
+                    && (line.force || !crate::landdefer::on() || line.deferred.age() >= crate::landdefer::most_wait());
                 if line.line.is_empty() {
-                    line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
+                    if kept_due {
+                        line.force = true;
+                        line.settling = true;
+                        break Ok(Vec::new());
+                    }
+                    line = if line.deferred.is_empty() {
+                        RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner())
+                    } else {
+                        // (A wake-up from a fault handler takes no lock and
+                        // may come just before this wait: looked at again
+                        // soon.)
+                        RELAY_MOVED.wait_timeout(line, std::time::Duration::from_millis(2)).unwrap_or_else(|e| e.into_inner()).0
+                    };
                     continue;
                 }
                 let fences: Vec<Option<u64>> = line
@@ -3976,6 +4038,12 @@ fn relay_worker() {
                 // SAFETY: a plain query.
                 let completed = unsafe { host.fence.GetCompletedValue() };
                 let n = landable(&fences, completed);
+                if n == 0 && kept_due {
+                    // What is kept first, while the card runs the next.
+                    line.force = true;
+                    line.settling = true;
+                    break Ok(Vec::new());
+                }
                 if n == 0 {
                     // The first thing is a flight the card has not run.
                     break Err(fences[0].unwrap_or(0));
@@ -4007,6 +4075,41 @@ fn relay_worker() {
             }
         }
     }
+}
+
+/// What a landing may keep for later ([`crate::landdefer`]), for
+/// [`Host::relay_card_back`]: the book of what is kept; per plan (in the
+/// order given) whether its pieces may be kept, its flight's number and the
+/// title memory its steps done on the card write; and of each plan whether
+/// it kept a piece; the kept pieces that land now; what else the landing
+/// puts into title memory (kept pieces under it land first).
+struct Keep<'a> {
+    book: &'a mut crate::landdefer::Book<std::sync::Arc<crate::shadow::Shadow>>,
+    plans: Vec<(bool, u64, Vec<(usize, usize)>)>,
+    kept: Vec<bool>,
+    due: Vec<(usize, usize, crate::landdefer::Waiting<std::sync::Arc<crate::shadow::Shadow>>)>,
+    under: Vec<(usize, usize)>,
+}
+
+/// With kept landings ([`crate::landdefer`]): whether `runs` refresh a copy
+/// over title memory where another copy's piece is kept (`kept`: from, to,
+/// the copy's key, in order). On the console both are the same memory to
+/// the GPU, which sees its own writes at once: the kept piece lands first.
+fn kept_read(kept: &[(usize, usize, usize)], runs: &[&HostList]) -> bool {
+    if kept.is_empty() {
+        return false;
+    }
+    runs.iter().any(|list| {
+        list.deferred().copies.iter().any(|step| match step {
+            Step::Refresh(shadow, at, len) => {
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                let end = at + len;
+                let first = kept.partition_point(|k| k.0 < at.saturating_sub(1 << 20));
+                kept[first..].iter().take_while(|k| k.0 < end).any(|k| k.1 > *at && k.2 != key)
+            }
+            _ => false,
+        })
+    })
 }
 
 /// [`relay`]: what shaders wrote to the declared ranges `back` of copies
@@ -4109,6 +4212,7 @@ fn late_line(frames: f64) {
     if !late() {
         return;
     }
+    crate::landdefer::log(frames);
     let s: Vec<f64> = LATE_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "submissions sent ahead per frame: {:.1} in {:.1} settles ({:.1} flights each time), {:.1} ms waiting for the card in them; \
@@ -5198,7 +5302,13 @@ impl Host {
     /// nothing is sent back up. `plans` come with the value signalled behind
     /// their flight. `meanwhile` is called while the fetch is on its way, if
     /// there is one.
-    fn relay_card_back(&self, plans: &[(&CardPlan, u64)], fetch: &mut Option<RelayFetch>, meanwhile: &mut dyn FnMut()) {
+    fn relay_card_back(
+        &self,
+        plans: &[(&CardPlan, u64)],
+        fetch: &mut Option<RelayFetch>,
+        meanwhile: &mut dyn FnMut(),
+        mut keep: Option<&mut Keep<'_>>,
+    ) {
         use crate::land;
         let gathering = std::time::Instant::now();
         let differs = {
@@ -5214,11 +5324,11 @@ impl Host {
         // have run, and their dwords are given to no other plan before these
         // are done with (`card_done`).
         let differs = differs.map(|(differs, dwords)| unsafe { std::slice::from_raw_parts(differs as *const u32, dwords) });
+        let mut seen = std::collections::HashSet::new();
         if let Some(differs) = differs {
             // Pieces caught while a later flight was at them (`torn`).
             let suspects = fetch.as_ref().map(|f| &f.suspects);
-            let mut seen = std::collections::HashSet::new();
-            for &(plan, behind) in plans {
+            for (pi, &(plan, behind)) in plans.iter().enumerate() {
                 plan.picked_found(differs);
                 let flags: Vec<(usize, u32, bool)> = plan
                     .ranges
@@ -5244,6 +5354,32 @@ impl Host {
                         }
                         let (lo, hi) = r.shadow.card_piece(&r.span, p);
                         if lo < hi && !seen.contains(&(copy, lo, hi)) {
+                            // Kept until the coherency point that covers
+                            // the flight ([`crate::landdefer`]).
+                            // (Not a copy on page tiles: its card buffer's
+                            // tiles are linked anew when the title remaps
+                            // pages there, `crate::pagetile`, and a piece
+                            // fetched later could be another page's.)
+                            if let Some(k) = keep.as_deref_mut()
+                                && k.plans[pi].0
+                                && !r.shadow.sideless()
+                                && (r.shadow.tiled().is_none() || {
+                                    crate::landdefer::count(crate::landdefer::stat::NOW_TILES, 1);
+                                    false
+                                })
+                            {
+                                let title = r.shadow.span().0 as usize + lo;
+                                if crate::landdefer::may_keep(title, title + (hi - lo), &k.plans[pi].2) {
+                                    use crate::landdefer::{count, stat};
+                                    let merged = k.book.piece(copy, &r.shadow, lo, hi, title, k.plans[pi].1);
+                                    count(if merged { stat::MERGED } else { stat::KEPT }, 1);
+                                    if !merged {
+                                        crate::landdefer::guard(title, title + (hi - lo));
+                                    }
+                                    k.kept[pi] = true;
+                                    continue;
+                                }
+                            }
                             let key = (r.shadow.id(), r.shadow.span().0 as usize + lo, hi - lo);
                             if fetch.as_ref().is_some_and(|f| f.had.holds(behind, key)) {
                                 land::count(land::stat::HAD, 1);
@@ -5263,6 +5399,44 @@ impl Host {
                     crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
                 }
             }
+        }
+        if let Some(k) = keep.as_deref_mut() {
+            // Kept pieces that land now go first: those of the flights due,
+            // and those under what else lands or is put into title memory
+            // now (a later byte over them must stay the later one).
+            use crate::landdefer::{count, stat};
+            let mut now: Vec<(usize, usize)> =
+                pieces.iter().map(|(shadow, lo, hi, _)| (shadow.span().0 as usize + lo, shadow.span().0 as usize + hi)).collect();
+            now.extend(k.under.iter().copied());
+            let now = crate::landdefer::pages_of(&now);
+            let under = k.book.take_under(&now);
+            count(stat::UNDER, under.len() as u64);
+            let mut first = std::mem::take(&mut k.due);
+            first.extend(under);
+            let mut ahead: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)> = Vec::new();
+            for (key, lo, w) in first {
+                count(stat::LANDED, 1);
+                count(stat::LANDED_BYTES, (w.hi - lo) as u64);
+                crate::landdefer::unguard(w.title, w.title + (w.hi - lo));
+                if seen.insert((key, lo, w.hi)) {
+                    ahead.push((w.copy, lo, w.hi, 0));
+                }
+            }
+            if !ahead.is_empty() {
+                ahead.append(&mut pieces);
+                pieces = ahead;
+                total = 0;
+                for piece in &mut pieces {
+                    piece.3 = total;
+                    total += (piece.2 - piece.1) as u64;
+                }
+            }
+            count(if pieces.is_empty() { stat::NO_FETCH } else { stat::FETCHES }, 1);
+        }
+        // (What lands is put through the title's own pages: none of them
+        // keeps a guard, which a kernel write would fail on.)
+        for (shadow, lo, hi, _) in &pieces {
+            crate::landdefer::open_for_landing(shadow.span().0 as usize + lo, shadow.span().0 as usize + hi);
         }
         if land::on() {
             // In the order they are landed, each byte of a copy once.
@@ -5436,6 +5610,15 @@ impl Host {
                 pieces.iter().map(|(shadow, lo, hi, _)| (shadow.id(), shadow.span().0 as usize + lo, hi - lo)),
             );
         }
+        // Kept pieces that came down with these hold nothing more.
+        if let Some(k) = keep {
+            for (shadow, lo, hi, _) in &pieces {
+                for (at, w) in k.book.landed(std::sync::Arc::as_ptr(shadow) as usize, *lo, *hi) {
+                    crate::landdefer::count(crate::landdefer::stat::HAD, 1);
+                    crate::landdefer::unguard(w.title, w.title + (w.hi - at));
+                }
+            }
+        }
         // Sends up to `after` are of no use to any later merge.
         crate::shadow::relay_fetched(after);
     }
@@ -5451,6 +5634,14 @@ impl Host {
     fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let landing = std::time::Instant::now();
         let mut stage = crate::timeline::span("landing: what is to be looked through");
+        // The landings kept until the coherency point that covers them
+        // ([`crate::landdefer`]): out of the line while this runs (the line
+        // is `settling` meanwhile, and its `written` still holds theirs).
+        let (mut book, forced) = {
+            let mut line = line();
+            (std::mem::take(&mut line.deferred), std::mem::take(&mut line.force))
+        };
+        let keeping = crate::landdefer::on();
         {
             let flights: Vec<&Flight> = items
                 .iter()
@@ -5459,9 +5650,46 @@ impl Host {
                     _ => None,
                 })
                 .collect();
-            if !flights.is_empty() {
+            // The order rule: the kept flights a tell of this landing covers
+            // land now, before anything is told; so do this landing's own
+            // flights that a tell in it covers.
+            let mut due: Vec<u64> = Vec::new();
+            let mut all = !keeping || forced;
+            if keeping || !book.is_empty() {
+                use crate::landdefer::{count, stat};
+                let tell = |book: &mut crate::landdefer::Book<std::sync::Arc<crate::shadow::Shadow>>, writes_back: bool, due: &mut Vec<u64>| {
+                    let covered = book.coverage.tell(writes_back);
+                    count(if covered.is_empty() { stat::TELLS_BARE } else { stat::TELLS_COVERED }, 1);
+                    due.extend(covered);
+                };
+                for item in &items {
+                    match item {
+                        Late::Run(f) => book.coverage.flight(f.number, f.writes_back),
+                        Late::Write(..) => tell(&mut book, false, &mut due),
+                        Late::Signal(_, _, writes_back) => tell(&mut book, *writes_back, &mut due),
+                    }
+                }
+                let crowded = book.flights() + flights.len() > crate::landdefer::most_flights();
+                let old = book.age() >= crate::landdefer::most_wait();
+                all |= crowded || old;
+                if all {
+                    if !keeping && !book.is_empty() {
+                        count(stat::FORCED_OFF, 1);
+                    } else if crowded || old {
+                        count(stat::FORCED_AGE, 1);
+                    }
+                    count(stat::BY_FORCE, book.flights() as u64);
+                    due.extend(book.coverage.all());
+                } else {
+                    count(stat::BY_TELL, due.iter().filter(|n| !flights.iter().any(|f| f.number == **n)).count() as u64);
+                }
+            }
+            // (Everything at once: every piece kept lands, whichever flight
+            // flagged it.)
+            let (going, due_pieces) = if all { book.take_all() } else { book.take(&due) };
+            if !flights.is_empty() || !going.is_empty() || !due_pieces.is_empty() {
                 // SAFETY: a plain query.
-                if unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
+                if !flights.is_empty() && unsafe { self.device.GetDeviceRemovedReason() }.is_err() {
                     let runs: Vec<&HostList> = flights.iter().flat_map(|f| f.order.iter().map(|&i| f.lists[i].host())).collect();
                     fail(format_args!(
                         "host GPU device removed after {} submissions sent ahead (VICTORY_RELAY=1) of {} lists{}{}",
@@ -5483,24 +5711,90 @@ impl Host {
                     }
                 }
                 let mut hand_back = relay_hand_back(&back);
-                stage.next("landing: copies in the card's memory");
-                self.relay_card_back(&plans, fetch, &mut || {
-                    if crate::land::on() {
-                        let _looking = crate::timeline::span("landing: looking through copies, beside the fetch");
-                        hand_back.look(crate::land::stat::SCAN_BESIDE);
+                // What may be kept ([`crate::landdefer`]): per plan, whether
+                // its flight may wait, its number and what its steps done on
+                // the card write; what else this landing puts into title
+                // memory (kept pieces under it land first).
+                let kept_plans: Vec<(bool, u64, Vec<(usize, usize)>)> = flights
+                    .iter()
+                    .filter(|f| f.card.is_some())
+                    .map(|f| {
+                        let own = f.own.as_ref().map(card_steps::Taken::copied_ranges).unwrap_or_default();
+                        (!all && !due.contains(&f.number), f.number, own)
+                    })
+                    .collect();
+                let mut keep = (keeping || !due_pieces.is_empty()).then(|| {
+                    let mut under: Vec<(usize, usize)> = back.iter().flat_map(|(_, r)| r.iter().copied()).collect();
+                    for item in &items {
+                        match item {
+                            Late::Run(f) => {
+                                under.extend(f.texture_back_ranges.iter().copied());
+                                for &i in &f.order {
+                                    let deferred = f.lists[i].host().deferred();
+                                    under.extend(
+                                        deferred.backs.iter().map(|&(_, at, [row, rows, pitch])| (at, at + rows.saturating_sub(1) * pitch + row)),
+                                    );
+                                }
+                            }
+                            Late::Write(at, _, bytes) => under.push((*at, *at + *bytes)),
+                            Late::Signal(..) => {}
+                        }
                     }
+                    Keep { book: &mut book, kept: vec![false; kept_plans.len()], plans: kept_plans, due: due_pieces, under }
                 });
+                stage.next("landing: copies in the card's memory");
+                self.relay_card_back(
+                    &plans,
+                    fetch,
+                    &mut || {
+                        if crate::land::on() {
+                            let _looking = crate::timeline::span("landing: looking through copies, beside the fetch");
+                            hand_back.look(crate::land::stat::SCAN_BESIDE);
+                        }
+                    },
+                    keep.as_mut(),
+                );
+                let kept: Vec<bool> = keep.map(|k| k.kept).unwrap_or_default();
                 stage.next("landing: copies in the PC's memory");
                 hand_back.merge();
                 stage.next("landing: ranges done with");
                 let finishing = std::time::Instant::now();
                 // Only now, and flight by flight: a range another flight
-                // in the air declared too stays closed to refreshes.
+                // in the air declared too stays closed to refreshes. A flight
+                // whose pieces are kept keeps its ranges of copies in the
+                // card's memory until it lands.
+                let mut plan = 0;
+                let mut held: Vec<u64> = Vec::new();
                 for flight in &flights {
+                    let kept_any = flight.card.is_some() && kept.get(plan).copied().unwrap_or(false);
+                    plan += usize::from(flight.card.is_some());
+                    if !kept_any {
+                        for (shadow, ranges) in &flight.back {
+                            shadow.copy_back_done(ranges);
+                        }
+                        continue;
+                    }
+                    let (mut done, mut written) = (Vec::new(), Vec::new());
                     for (shadow, ranges) in &flight.back {
+                        if shadow.carded() {
+                            done.push((shadow.clone(), ranges.clone()));
+                            written.extend(ranges.iter().copied());
+                        } else {
+                            shadow.copy_back_done(ranges);
+                        }
+                    }
+                    book.hold(crate::landdefer::Held { number: flight.number, done, written });
+                    held.push(flight.number);
+                }
+                crate::landdefer::count(crate::landdefer::stat::FLIGHTS, held.len() as u64);
+                for flight in &going {
+                    for (shadow, ranges) in &flight.done {
                         shadow.copy_back_done(ranges);
                     }
                 }
+                // The order rule waits only for the flights kept.
+                let not_kept: Vec<u64> = flights.iter().map(|f| f.number).filter(|n| !held.contains(n)).collect();
+                book.coverage.forget(&not_kept);
                 crate::land::spent(crate::land::stat::DONE, finishing);
                 COPY_BACK[0].fetch_add(landing.elapsed().as_micros() as u64, Ordering::Relaxed);
                 RELAY_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -5535,7 +5829,7 @@ impl Host {
                     what.write(at as *mut u8, bytes);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
-                Late::Signal(fence, value) => {
+                Late::Signal(fence, value, _) => {
                     crate::fence::set(fence as crate::object::This, value);
                     crate::land::spent(crate::land::stat::TOLD, telling)
                 }
@@ -5560,15 +5854,18 @@ impl Host {
                 landed: kept,
                 in_hand,
                 landing,
+                deferred,
+                kept: kept_pieces,
                 ..
             } = &mut *line;
             kept.extend(landed);
             in_hand.clear();
             landing.clear();
-            // What is still in the air, from the flights that are.
+            // What is still in the air, from the flights that are, and what
+            // the kept landings declared.
             written.clear();
             *lists = 0;
-            let mut ranges = Vec::new();
+            let mut ranges = book.written();
             for item in items.iter() {
                 if let Late::Run(flight) = item {
                     *lists += flight.order.len().max(1);
@@ -5577,6 +5874,11 @@ impl Host {
                 }
             }
             join_ranges(written, ranges);
+            *kept_pieces = book.pieces_by_copy();
+            kept_pieces.sort_unstable();
+            // (For refreshes that write card sides directly, `crate::rebar`.)
+            crate::landdefer::note_kept(kept_pieces);
+            *deferred = book;
             *settling = false;
             // The landed lists are reset, and what queues hold looked at,
             // by the helper thread (they take locks a waiter may hold).
@@ -5789,6 +6091,7 @@ impl Host {
         let after = std::time::Instant::now();
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
+        let writes_back = order.iter().any(|&i| lists[i].host().deferred().writes_back);
         let most = {
             let mut line = line();
             let Line { line: items, written, lists: flying, target, .. } = &mut *line;
@@ -5810,6 +6113,7 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                writes_back,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             *flying >= late_most()
@@ -5867,6 +6171,8 @@ impl Host {
                 back: sent.back,
                 own: sent.own,
                 texture_back_ranges: sent.texture_back_ranges,
+                // (Our own list: the present's copy.)
+                writes_back: false,
             }));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
@@ -5900,7 +6206,7 @@ impl Host {
             // nothing is being landed. Every point that settled before
             // comes here, so each still sees title memory, fences and
             // bottom-of-pipe values as after a settle.
-            relay_wait(why, |line| line.line.is_empty() && !line.settling);
+            relay_wait(why, |line| line.line.is_empty() && !line.settling && line.deferred.is_empty());
             return;
         }
         let _landing = stages::enter(Stage::Landing);
@@ -6015,7 +6321,7 @@ impl Host {
                         landed.push((flight.lists, flight.order));
                     }
                     Late::Write(at, what, bytes) => what.write(at as *mut u8, bytes),
-                    Late::Signal(fence, value) => crate::fence::set(fence as crate::object::This, value),
+                    Late::Signal(fence, value, _) => crate::fence::set(fence as crate::object::This, value),
                 }
             }
             if last > 0 {
@@ -6109,6 +6415,10 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        // (A guard of a kept landing this thread meets while it prepares
+        // does not make it wait: the thread that lands may need what it
+        // holds, [`crate::landdefer::hit`].)
+        let _ours = crate::landdefer::Ours::enter();
         stages::mark(Stage::Descriptors);
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation).
@@ -6160,6 +6470,14 @@ impl Host {
             } else {
                 self.settle(&mut submitted, why);
             }
+        }
+        // A refresh of a copy over a piece kept for another one
+        // ([`crate::landdefer`]): that piece lands first.
+        if late && kept_read(&line().kept, runs) {
+            waited_for_flights = true;
+            #[cfg(feature = "diagnostics")]
+            blame("a refresh over a kept landing", &[], 0, 0);
+            relay_wait(WHY_READ, |line| !kept_read(&line.kept, runs));
         }
         ahead.part(13);
         stages::mark(Stage::Descriptors);
@@ -7719,6 +8037,11 @@ impl HostList {
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
         self.deferred.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The list asks for a write-back of the GPU's L2 ([`crate::landdefer`]).
+    pub(crate) fn note_write_back(&self) {
+        self.deferred().writes_back = true;
     }
 
     /// Copies `len` bytes from `src` to `dst` when the list is submitted.
