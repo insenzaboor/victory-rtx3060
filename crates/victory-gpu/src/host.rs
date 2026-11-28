@@ -8445,6 +8445,18 @@ fn submit_split_line(frames: f64) {
              {again:.1} begun again after a wait for flights"
         );
     }
+    let pieces = FRONT_PIECES.each_ref().map(|n| n.swap(0, Ordering::Relaxed) as f64 / frames);
+    if pieces[0] > 0.0 || (pieces[3] > 0.0 && front_asked()) {
+        tracing::info!(
+            "refreshes in front gathered beside, per frame: {:.1} in pieces of at most {} steps (VICTORY_FRONT_PIECES), {:.1} pieces, {:.2} ms; {:.1} a list a job, {:.2} ms",
+            pieces[0],
+            front_piece(),
+            pieces[1],
+            pieces[2] / 1e6,
+            pieces[3],
+            pieces[4] / 1e6,
+        );
+    }
 }
 
 /// More of the preparing, per frame, for the frame-rate line (diagnostics).
@@ -8620,6 +8632,215 @@ fn ahead_of_writes() -> bool {
 fn refresh_front() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     ahead_of_writes() && (joins_asked().0 > 1 || *ON.get_or_init(|| crate::switch::on("VICTORY_REFRESH_FRONT")))
+}
+
+/// The fewest steps of a submission whose refreshes in front are gathered in
+/// pieces beside the submitting thread ([`front_piece`]).
+const FRONT_PIECE_STEPS: usize = 4096;
+
+/// The most steps of one piece that [`Batch::refresh_front`] folds on a
+/// thread of its own (`VICTORY_FRONT_PIECES=1`: 1024; `=<n>`: n, 64 at least;
+/// off by default, 0; `VICTORY_AB` may flip it, at the size given or 1024),
+/// for submissions of [`FRONT_PIECE_STEPS`] steps or more.
+///
+/// The submitting thread walks every step of a submission to gather what is
+/// refreshed in front of them, and one list of the frame's first submission
+/// holds most of the frame's steps: in American Victory's run q15 one such
+/// gathering stood 25 ms on the submitting thread with the kept threads idle,
+/// the card idle behind it. Pieces of the lists fold on the kept threads
+/// ([`fold_touches`]) and join in order ([`join_keys`]), the parts moved to
+/// their lists' first pieces ([`front_pieces`]): the spans are the same as
+/// [`front_spans`] gives (`front_pieces_tests`).
+fn front_piece() -> usize {
+    static SIZE: OnceLock<usize> = OnceLock::new();
+    let size = *SIZE.get_or_init(|| match std::env::var("VICTORY_FRONT_PIECES").ok().map(|v| v.trim().parse::<usize>()) {
+        Some(Ok(0)) | None => 0,
+        Some(Ok(1)) | Some(Err(_)) => 1024,
+        Some(Ok(n)) => n.max(64),
+    });
+    #[cfg(feature = "diagnostics")]
+    if let Some(on) = crate::ab::pick("VICTORY_FRONT_PIECES") {
+        return if !on { 0 } else if size == 0 { 1024 } else { size };
+    }
+    size
+}
+
+/// Whether [`front_piece`] was asked for at all (set, or named by
+/// `VICTORY_AB`): the meter line then shows the gatherings of both ways.
+fn front_asked() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if crate::ab::bit("VICTORY_FRONT_PIECES").is_some() {
+        return true;
+    }
+    static SET: OnceLock<bool> = OnceLock::new();
+    *SET.get_or_init(|| std::env::var_os("VICTORY_FRONT_PIECES").is_some_and(|v| v != "0"))
+}
+
+/// Since the last frame-rate line, of [`Batch::refresh_front`]'s gatherings
+/// of [`FRONT_PIECE_STEPS`] steps or more while [`front_piece`] was asked
+/// for: in pieces how many, their pieces, their nanoseconds; on the
+/// submitting thread alone ("a list a job" in American Victory's line, which
+/// this tree's line keeps word for word) how many, their nanoseconds.
+static FRONT_PIECES: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// The lists of `lens` steps cut in pieces of at most `most` (each list one
+/// piece at least, an empty one too): (list, from, to) in order, and `parts`
+/// (the lists at which a part begins) as the pieces at which it does.
+fn front_pieces(lens: &[usize], parts: &[usize], most: usize) -> (Vec<(usize, usize, usize)>, Vec<usize>) {
+    let most = most.max(1);
+    let mut pieces = Vec::with_capacity(lens.len());
+    let mut firsts = Vec::with_capacity(lens.len());
+    for (n, &len) in lens.iter().enumerate() {
+        firsts.push(pieces.len());
+        let mut from = 0;
+        loop {
+            let to = (from + most).min(len);
+            pieces.push((n, from, to));
+            from = to;
+            if from >= len {
+                break;
+            }
+        }
+    }
+    let parts = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+    (pieces, parts)
+}
+
+/// Touches of one piece of a list, per copy in the order of their first
+/// touch: the span of its refreshes before its first write, and whether it
+/// is written.
+fn fold_touches(touches: impl Iterator<Item = Touch>) -> Vec<(usize, usize, usize, bool)> {
+    let mut at: ByCopy<usize> = ByCopy::default();
+    let mut copies: Vec<(usize, usize, usize, bool)> = Vec::new();
+    let mut last = usize::MAX;
+    for touch in touches {
+        let (key, range) = match touch {
+            Touch::Refresh(key, from, to) => (key, Some((from, to))),
+            Touch::Write(key) => (key, None),
+            _ => continue,
+        };
+        // (Most come several times on end.)
+        let i = if copies.get(last).is_some_and(|c| c.0 == key) {
+            last
+        } else {
+            *at.entry(key).or_insert_with(|| {
+                copies.push((key, usize::MAX, 0, false));
+                copies.len() - 1
+            })
+        };
+        last = i;
+        let c = &mut copies[i];
+        match range {
+            Some((from, to)) if !c.3 => (c.1, c.2) = (c.1.min(from), c.2.max(to)),
+            Some(_) => {}
+            None => c.3 = true,
+        }
+    }
+    copies
+}
+
+/// [`front_spans`] of the pieces whose folds are `pieces` ([`fold_touches`]),
+/// a new part of the submission beginning at each of `parts`: the same spans,
+/// in the same order (`front_pieces_tests`).
+fn join_keys<'a>(pieces: impl Iterator<Item = &'a [(usize, usize, usize, bool)]>, parts: &[usize]) -> Vec<(usize, usize, usize)> {
+    let mut at: ByCopy<usize> = ByCopy::default();
+    let mut spans: Vec<(usize, usize, usize)> = Vec::new();
+    let mut given: Vec<u32> = Vec::new();
+    let mut part = 1;
+    for (n, copies) in pieces.enumerate() {
+        if parts.contains(&n) {
+            part += 1;
+        }
+        for &(key, from, to, written) in copies {
+            let i = *at.entry(key).or_insert_with(|| {
+                spans.push((key, usize::MAX, 0));
+                given.push(0);
+                spans.len() - 1
+            });
+            // What the piece refreshes before it writes the copy counts
+            // unless an earlier piece of this part gave the copy to shaders.
+            if given[i] != part && from < to {
+                (spans[i].1, spans[i].2) = (spans[i].1.min(from), spans[i].2.max(to));
+            }
+            if written {
+                given[i] = part;
+            }
+        }
+    }
+    spans.retain(|s| s.1 < s.2);
+    spans
+}
+
+#[cfg(test)]
+mod front_pieces_tests {
+    use super::{Touch, fold_touches, front_pieces, front_spans, join_keys};
+
+    /// `VICTORY_FRONT_PIECES`: lists cut in pieces of any size, each piece
+    /// folded on its own and the pieces joined with the parts moved to their
+    /// first pieces, give what the whole submission's touches give, in the
+    /// same order.
+    #[test]
+    fn pieces_of_lists_folded_apart_and_joined_give_the_submissions_spans() {
+        #[derive(Clone, Copy)]
+        enum T {
+            R(usize, usize, usize),
+            W(usize),
+        }
+        let touch = |t: T| match t {
+            T::R(k, f, e) => Touch::Refresh(k, f, e),
+            T::W(k) => Touch::Write(k),
+        };
+        let mut seed = 0x2545_f491_u64;
+        let mut next = |n: usize| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) as usize % n
+        };
+        let page = 4096;
+        for _ in 0..3000 {
+            let lists = 1 + next(6);
+            let copies = 1 + next(5);
+            let mut parts = Vec::new();
+            let mut steps: Vec<Vec<T>> = Vec::new();
+            for n in 0..lists {
+                if n > 0 && next(3) == 0 {
+                    parts.push(n);
+                }
+                let list: Vec<T> = (0..next(20))
+                    .map(|_| {
+                        let key = 0x1000 * (1 + next(copies));
+                        if next(5) == 0 {
+                            T::W(key)
+                        } else {
+                            let from = next(8) * page + next(page);
+                            T::R(key, from, from + 1 + next(page / 2))
+                        }
+                    })
+                    .collect();
+                steps.push(list);
+            }
+            let mut whole = Vec::new();
+            for (n, list) in steps.iter().enumerate() {
+                if parts.contains(&n) {
+                    whole.push(Touch::Part);
+                }
+                whole.extend(list.iter().map(|&t| touch(t)));
+            }
+            let lens: Vec<usize> = steps.iter().map(Vec::len).collect();
+            let most = 1 + next(6);
+            let (pieces, piece_parts) = front_pieces(&lens, &parts, most);
+            assert!(pieces.iter().all(|&(n, from, to)| from <= to && to <= lens[n] && to - from <= most));
+            for (n, &len) in lens.iter().enumerate() {
+                let covered: usize = pieces.iter().filter(|p| p.0 == n).map(|p| p.2 - p.1).sum();
+                assert_eq!(covered, len);
+            }
+            let folds: Vec<_> = pieces.iter().map(|&(n, f, e)| fold_touches(steps[n][f..e].iter().map(|&t| touch(t)))).collect();
+            assert_eq!(join_keys(folds.iter().map(|s| s.as_slice()), &piece_parts), front_spans(whole.into_iter()), "parts {parts:?}");
+        }
+        // Empty lists are a piece each, and the parts follow the lists.
+        let (pieces, parts) = front_pieces(&[0, 5, 0, 2], &[1, 3], 2);
+        assert_eq!(pieces, [(0, 0, 0), (1, 0, 2), (1, 2, 4), (1, 4, 5), (2, 0, 0), (3, 0, 2)]);
+        assert_eq!(parts, [1, 5]);
+    }
 }
 
 /// Per copy what is refreshed in front of a submission's steps, as
@@ -8958,27 +9179,106 @@ impl Batch {
             self.copy_spans(runs);
         }
         let mut due = Vec::new();
-        self.touches.clear();
-        for (n, list) in runs.iter().enumerate() {
-            if parts.contains(&n) {
-                self.touches.push(Touch::Part);
-            }
-            for step in &list.deferred().copies {
-                match step {
-                    Step::Refresh(shadow, at, len) => {
-                        self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
+        // (Read once for the submission: `VICTORY_AB` may flip it between.)
+        let piece = front_piece();
+        let asked = piece > 0 || front_asked();
+        let lens: Vec<usize> =
+            if asked { runs.iter().map(|list| list.deferred().copies.len()).collect() } else { Vec::new() };
+        let big = lens.iter().sum::<usize>() >= FRONT_PIECE_STEPS;
+        let gathering = std::time::Instant::now();
+        let found = if piece > 0 && big {
+            // `VICTORY_FRONT_PIECES`: the lists' steps in pieces of at most
+            // `piece`, each folded on a kept thread, the pieces joined in
+            // order ([`front_pieces`], [`join_keys`]).
+            let (pieces, piece_parts) = front_pieces(&lens, parts, piece);
+            // Each list's steps held for the gathering (they are behind the
+            // list's lock, and the pieces of one list are read at once): the
+            // lists are this submission's, which nobody else touches now.
+            let held: Vec<std::sync::MutexGuard<'_, Deferred>> = runs.iter().map(|list| list.deferred()).collect();
+            #[derive(Clone, Copy)]
+            struct Steps(*const (*const Step, usize), usize);
+            // SAFETY: the steps are held above until every job is done (the
+            // call waits for them), and the jobs only read them.
+            unsafe impl Send for Steps {}
+            unsafe impl Sync for Steps {}
+            let slices: Vec<(*const Step, usize)> = held.iter().map(|d| (d.copies.as_ptr(), d.copies.len())).collect();
+            let at = Steps(slices.as_ptr(), slices.len());
+            let count = pieces.len();
+            type Folded = (Vec<(usize, usize, usize, bool)>, Vec<std::sync::Arc<crate::texture::Staging>>);
+            let folds: std::sync::Arc<Vec<std::sync::Mutex<Option<Folded>>>> =
+                std::sync::Arc::new((0..count).map(|_| std::sync::Mutex::new(None)).collect());
+            let out = folds.clone();
+            let textures = wide_textures();
+            crate::shadow::wide_each(count, move |i| {
+                let at = at;
+                let (n, from, to) = pieces[i];
+                debug_assert!(n < at.1);
+                // SAFETY: as above; `from..to` lies in the list's steps.
+                let steps = unsafe {
+                    let (first, len) = *at.0.add(n);
+                    debug_assert!(from <= to && to <= len);
+                    std::slice::from_raw_parts(first.add(from), to - from)
+                };
+                let mut staged = Vec::new();
+                let touches = steps.iter().filter_map(|step| match step {
+                    Step::Refresh(shadow, at, len) => Some(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len)),
+                    Step::GpuWrite(shadow, ..) => Some(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
+                    Step::Texture(staging) if textures => {
+                        staged.push(staging.clone());
+                        None
                     }
-                    Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
-                    Step::Texture(staging) if wide_textures() => {
-                        if self.texture_due(staging) {
-                            due.push(staging.clone());
-                        }
+                    _ => None,
+                });
+                let copies = fold_touches(touches);
+                *out[i].lock().unwrap_or_else(|e| e.into_inner()) = Some((copies, staged));
+            });
+            drop(slices);
+            drop(held);
+            let folds: Vec<Folded> =
+                folds.iter().map(|m| m.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default()).collect();
+            // The textures in the order of the steps, each once, as below.
+            for (_, staged) in &folds {
+                for staging in staged {
+                    if self.texture_due(staging) {
+                        due.push(staging.clone());
                     }
-                    _ => {}
                 }
             }
-        }
-        let found = front_spans(self.touches.drain(..));
+            let found = join_keys(folds.iter().map(|f| f.0.as_slice()), &piece_parts);
+            FRONT_PIECES[0].fetch_add(1, Ordering::Relaxed);
+            FRONT_PIECES[1].fetch_add(count as u64, Ordering::Relaxed);
+            FRONT_PIECES[2].fetch_add(gathering.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            found
+        } else {
+            self.touches.clear();
+            for (n, list) in runs.iter().enumerate() {
+                if parts.contains(&n) {
+                    self.touches.push(Touch::Part);
+                }
+                for step in &list.deferred().copies {
+                    match step {
+                        Step::Refresh(shadow, at, len) => {
+                            self.touches.push(Touch::Refresh(std::sync::Arc::as_ptr(shadow) as usize, *at, *at + *len));
+                        }
+                        Step::GpuWrite(shadow, ..) => self.touches.push(Touch::Write(std::sync::Arc::as_ptr(shadow) as usize)),
+                        Step::Texture(staging) if wide_textures() => {
+                            if self.texture_due(staging) {
+                                due.push(staging.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            let found = front_spans(self.touches.drain(..));
+            // (Only while the switch is asked for, to compare: an off
+            // phase of `VICTORY_AB` counts here.)
+            if big && asked {
+                FRONT_PIECES[3].fetch_add(1, Ordering::Relaxed);
+                FRONT_PIECES[4].fetch_add(gathering.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            }
+            found
+        };
         let spans: Vec<_> = found
             .into_iter()
             .filter_map(|(key, from, to)| Some((self.spans.get(*self.spans_at.get(&key)?)?.0.clone(), from, to)))
