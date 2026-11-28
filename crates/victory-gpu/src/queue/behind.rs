@@ -270,10 +270,12 @@ impl<W: Work> Lane<W> {
                 let mut state = self.lock();
                 while state.asked == state.served {
                     if state.items.is_empty() {
+                        crate::submit_stages::mark(crate::submit_stages::Stage::Idle);
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
                     } else {
                         // It stands at something the CPU may write without
                         // a call of ours.
+                        crate::submit_stages::mark(crate::submit_stages::Stage::Stalled);
                         let (back, out) =
                             self.work.wait_timeout(state, Duration::from_millis(1)).unwrap_or_else(|e| e.into_inner());
                         state = back;
@@ -284,6 +286,8 @@ impl<W: Work> Lane<W> {
                 }
                 (state.asked, state.next)
             };
+            crate::submit_stages::mark(crate::submit_stages::Stage::Line);
+            crate::submit_stages::tick();
             self.look(limit);
             let mut state = self.lock();
             state.served = state.served.max(asked);
@@ -675,6 +679,7 @@ impl Work for Job {
                 }
             }
             Job::Present(texture, overlay, shown) => {
+                let presenting = crate::submit_stages::enter(crate::submit_stages::Stage::Present);
                 if let Some((texture, state)) = texture {
                     // (Where its lists were not translated when the title
                     // presented: the state they left it in.)
@@ -685,6 +690,8 @@ impl Work for Job {
                     });
                     super::show_planes(&texture.texture, state, over, shown);
                 }
+                drop(presenting);
+                crate::submit_stages::presented();
                 QUEUED.fetch_sub(1, Relaxed);
             }
         }
@@ -783,6 +790,7 @@ fn started() -> bool {
             // SAFETY: this thread's own priority.
             unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) };
             crate::cores::keep_on_fast_cores("victory-submit");
+            crate::submit_stages::start();
             OURS.set(true);
             let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| LANE.serve()));
             if ended.is_err() {

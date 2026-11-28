@@ -93,6 +93,7 @@ mod tiles;
 pub mod signature;
 #[cfg(windows)]
 pub mod streamline;
+mod submit_stages;
 mod switch;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod ab;

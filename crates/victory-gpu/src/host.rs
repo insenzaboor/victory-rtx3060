@@ -19,6 +19,8 @@ use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObj
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{Interface, PCWSTR, w};
 
+use crate::submit_stages::{self as stages, Stage};
+
 /// Resource states without the console's own bits (compression hints from
 /// bit 25 up), which the host rejects.
 pub(crate) fn pc_state(state: u32) -> u32 {
@@ -312,7 +314,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         a.queue.Signal(&a.fence, a.value)?;
         if a.fence.GetCompletedValue() < a.value {
             a.fence.SetEventOnCompletion(a.value, a.event)?;
-            WaitForSingleObject(a.event, INFINITE);
+            stages::during(Stage::FenceWait, || WaitForSingleObject(a.event, INFINITE));
         }
     }
     let us = started.elapsed().as_micros() as u64;
@@ -3728,6 +3730,7 @@ pub(crate) fn settle_for_fence() {
 /// Resets the host lists of settled flights and keeps them for reuse, as
 /// a queue does for the lists it ran (`crate::list::recycle`).
 fn land() {
+    let _stage = stages::enter(Stage::Recycle);
     let landed: Vec<_> = {
         let mut line = line();
         let n = line.landed.len().saturating_sub(bury_lag() as usize);
@@ -3769,7 +3772,7 @@ unsafe fn wait_host_fence(fence: &ID3D12Fence, target: u64, event: HANDLE, conte
             "{context}: SetEventOnCompletion({target}) failed: {e}"
         ));
     }
-    let status = unsafe { WaitForSingleObject(event, INFINITE) };
+    let status = stages::during(Stage::FenceWait, || unsafe { WaitForSingleObject(event, INFINITE) });
     if status != WAIT_OBJECT_0 {
         fail(format_args!("{context}: fence wait failed: {status:?}"));
     }
@@ -3874,6 +3877,7 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     if done(&line) {
         return;
     }
+    let _stage = stages::enter(Stage::RelayWait);
     LATE_STATS[1].fetch_add(1, Ordering::Relaxed);
     LATE_STATS[why].fetch_add(1, Ordering::Relaxed);
     let was_working = working(false);
@@ -4912,8 +4916,9 @@ impl Host {
                             card_pass(list, &run, size as u32, 0, 0);
                         }
                     }
-                    list.Close()?;
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    stages::during(Stage::Closing, || list.Close())?;
+                    let sending = [Some(list.cast()?)];
+                    stages::during(Stage::Execute, || self.queue.ExecuteCommandLists(&sending));
                     Ok(())
                 })()
             };
@@ -5018,7 +5023,7 @@ impl Host {
                         card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                     }
-                    list.Close()?;
+                    stages::during(Stage::Closing, || list.Close())?;
                     list.cast()
                 })()
             };
@@ -5263,23 +5268,23 @@ impl Host {
                 for (shadow, lo, hi, at) in check.as_ref().map_or(&pieces, |c| &c.copies) {
                     list.CopyBufferRegion(&buffer, *at, &shadow.buffer, *lo as u64, (*hi - *lo) as u64);
                 }
-                list.Close()?;
+                stages::during(Stage::Closing, || list.Close())?;
                 let lists = [Some(list.cast::<ID3D12CommandList>()?)];
                 let _fetching = crate::timeline::span("landing: fetching pieces");
                 if let Some(queue) = &copy_queue {
-                    queue.ExecuteCommandLists(&lists);
+                    stages::during(Stage::Execute, || queue.ExecuteCommandLists(&lists));
                     queue.Signal(&fence, sent)?;
                     meanwhile();
                     fence.SetEventOnCompletion(sent, event)?;
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
-                    WaitForSingleObject(event, INFINITE);
+                    stages::during(Stage::FenceWait, || WaitForSingleObject(event, INFINITE));
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
                 // far are ahead of this fetch, every later one behind it.
                 let order = QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner());
-                self.queue.ExecuteCommandLists(&lists);
+                stages::during(Stage::Execute, || self.queue.ExecuteCommandLists(&lists));
                 let after = *order;
                 drop(order);
                 self.card_sent();
@@ -5288,7 +5293,7 @@ impl Host {
                 fence.SetEventOnCompletion(sent, event)?;
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(None);
-                WaitForSingleObject(event, INFINITE);
+                stages::during(Stage::FenceWait, || WaitForSingleObject(event, INFINITE));
                 Ok(after)
             })()
         };
@@ -5572,14 +5577,15 @@ impl Host {
                     for &(i, lo, hi, at) in &pieces {
                         list.CopyBufferRegion(fetched, at, &plan.ranges[i].shadow.buffer, lo as u64, (hi - lo) as u64);
                     }
-                    list.Close()?;
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    stages::during(Stage::Closing, || list.Close())?;
+                    let sending = [Some(list.cast()?)];
+                    stages::during(Stage::Execute, || self.queue.ExecuteCommandLists(&sending));
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
-                    WaitForSingleObject(self.event, INFINITE);
+                    stages::during(Stage::FenceWait, || WaitForSingleObject(self.event, INFINITE));
                     stood(waiting);
                     working(was_working);
                     Ok(())
@@ -5709,6 +5715,7 @@ impl Host {
             crate::list::recycle(lists, &order);
             return;
         };
+        let _noting = stages::enter(Stage::Noting);
         let after = std::time::Instant::now();
         let told = !sent.writes.is_empty();
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
@@ -5767,6 +5774,7 @@ impl Host {
         let Some((submitted, sent)) = self.submit(&[list], &[], true) else {
             return 0;
         };
+        let _noting = stages::enter(Stage::Noting);
         let number = sent.number;
         {
             let mut line = line();
@@ -5825,6 +5833,7 @@ impl Host {
             relay_wait(why, |line| line.line.is_empty() && !line.settling);
             return;
         }
+        let _landing = stages::enter(Stage::Landing);
         let was_working = working(true);
         let _settling = crate::timeline::span("settling flights");
         let mut counted = false;
@@ -5858,7 +5867,7 @@ impl Host {
                             working(false);
                             #[cfg(feature = "diagnostics")]
                             let _card = crate::timeline::card_wait(Some(*submitted));
-                            WaitForSingleObject(self.event, INFINITE);
+                            stages::during(Stage::FenceWait, || WaitForSingleObject(self.event, INFINITE));
                             stood(waiting);
                             working(true);
                         }
@@ -6001,6 +6010,9 @@ impl Host {
     /// ([`joins`]): those go to the queue in calls of their own, one after the
     /// other, as they would have.
     fn submit<'a>(&'a self, runs: &[&HostList], parts: &[usize], late: bool) -> Option<(std::sync::MutexGuard<'a, u64>, Sent)> {
+        // The stages below are this submission's; the caller's (the line, a
+        // present) runs again when it returns.
+        let _stages = stages::enter(Stage::Lock);
         let called = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::submission_begins();
@@ -6008,6 +6020,7 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        stages::mark(Stage::Descriptors);
         // Upscalings these lists recorded, in submission order: the next
         // present tags the latest (frame generation).
         for run in runs {
@@ -6031,6 +6044,7 @@ impl Host {
         let ahead = Split::begin();
         SPLIT[11].fetch_add(called.elapsed().as_nanos() as u64, Ordering::Relaxed);
         stage.next("submit: steps given to the card");
+        stages::mark(Stage::CardSteps);
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
@@ -6038,6 +6052,9 @@ impl Host {
         let own = if late { self.card_steps(runs) } else { None };
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
+        // (What is read against what flights write; the waits are stages of
+        // their own.)
+        stages::mark(Stage::Watch);
         let mut waited_for_flights = false;
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
@@ -6056,6 +6073,7 @@ impl Host {
             }
         }
         ahead.part(13);
+        stages::mark(Stage::Descriptors);
         // Descriptors the title copied into placed heaps directly, before
         // command lists that index those slots are submitted. (Begun first:
         // again after a wait for flights, whose landings wrote title memory,
@@ -6093,6 +6111,7 @@ impl Host {
         // move them.
         let probe = two_queues::on().then(|| two_queues::probe(runs));
         stage.next("submit: the sweep");
+        stages::mark(Stage::Sweep);
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
         // of is named by no list, and nothing runs now (behind flights the
@@ -6117,6 +6136,7 @@ impl Host {
         }
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
+        stages::mark(Stage::Watch);
         // The helpers awake from here to the end (`VICTORY_PASSES_HOT`,
         // `crate::shadow::passes_hot_us`): this submission's passes find
         // them so, the waking overlapping the asking below.
@@ -6176,28 +6196,32 @@ impl Host {
         // What flights in the air may write.
         let air = line().written.clone();
         stage.next("submit: refreshes ahead of writes");
+        stages::mark(Stage::Refreshes);
         if refresh_front() {
             batch.refresh_front(runs, &parts);
         } else if ahead_of_writes() {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        stages::mark(Stage::Deferred);
         for list in runs {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
-            if let Some(prelude) = list.prelude(&uploads) {
+            if let Some(prelude) = stages::during(Stage::Preludes, || list.prelude(&uploads)) {
                 lists.push(Some(prelude));
             }
             lists.push(list.list.cast().ok());
         }
         batch.fill();
         stage.next("submit: the last refreshes");
+        stages::mark(Stage::Refreshes);
         batch.flush();
         crate::watch::ask_once_end();
         split.part(2);
         stage.next("submit: snapshots");
+        stages::mark(Stage::Snapshots);
         // The snapshots of the ranges shaders may write, if they were left
         // for now (`crate::shadow::wide_back`): the refreshes are done, the
         // lists have not gone to the card.
@@ -6210,6 +6234,7 @@ impl Host {
         }
         split.part(3);
         stage.next("submit: copies in the card's memory");
+        stages::mark(Stage::CardSetup);
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
         // write follows them in the same submission.
@@ -6241,17 +6266,20 @@ impl Host {
         }
         split.part(4);
         stage.next("submit: waiting for the heaps' records");
+        stages::mark(Stage::HeapsWait);
         let heaps_began = std::time::Instant::now();
         drop(heaps_synced);
         if crate::heap_marks::on() {
             crate::heap_marks::heaps_waited(heaps_began.elapsed().as_nanos() as u64);
         }
+        stages::mark(Stage::Descriptors);
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
         split.part(15);
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
+        stages::mark(Stage::Execute);
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
         let stamp = stamps::take();
@@ -6277,10 +6305,12 @@ impl Host {
                 let mut from = 0;
                 for to in cuts.into_iter().chain([lists.len()]) {
                     self.queue.ExecuteCommandLists(&lists[from..to]);
+                    stages::executing(to - from);
                     from = to;
                 }
                 self.queue.Signal(&self.fence, *submitted)
             };
+            stages::mark(Stage::Noting);
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
             crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
@@ -6327,16 +6357,19 @@ impl Host {
         let groups = [&lists[..]];
         submitting(2, runs.len());
         for (i, group) in groups.iter().enumerate() {
+            stages::mark(Stage::Execute);
             *submitted += 1;
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
                 self.queue.ExecuteCommandLists(group);
+                stages::executing(group.len());
                 self.card_sent();
                 let waited = self
                     .queue
                     .Signal(&self.fence, *submitted)
                     .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                stages::mark(Stage::Noting);
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
                 match waited {
@@ -6344,7 +6377,7 @@ impl Host {
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _card = crate::timeline::card_wait(Some(*submitted));
-                        WaitForSingleObject(self.event, INFINITE);
+                        stages::during(Stage::FenceWait, || WaitForSingleObject(self.event, INFINITE));
                         stood(started);
                         working(true);
                     }
@@ -6411,6 +6444,7 @@ impl Host {
         }
         submitting(3, runs.len());
         stage.next("submit: copying back");
+        stages::mark(Stage::CopyBack);
         // What shaders wrote goes back before the bottom-of-pipe writes,
         // which tell the title the GPU is done; each range once per
         // submission, however many dispatches declared it (the world's
@@ -6852,7 +6886,7 @@ impl HostList {
             }
         }
         // SAFETY: our list.
-        if let Err(e) = unsafe { self.list.Close() } {
+        if let Err(e) = stages::during(Stage::Closing, || unsafe { self.list.Close() }) {
             fail(format_args!(
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
@@ -7470,7 +7504,7 @@ impl HostList {
                 if !barriers.is_empty() {
                     list.ResourceBarrier(&barriers);
                 }
-                list.Close()
+                stages::during(Stage::Closing, || list.Close())
             })
         };
         if let Err(e) = recorded {
@@ -9794,6 +9828,13 @@ impl Meter {
         crate::descriptor::sync_line(frames);
         late_line(frames);
         crate::queue::behind_line(frames);
+        #[cfg(feature = "diagnostics")]
+        {
+            let stages = crate::submit_stages::line(frames);
+            if !stages.is_empty() {
+                tracing::info!("the submitting thread per frame (VICTORY_SUBMIT_STAGES=1){stages}");
+            }
+        }
         crate::streamline::line(frames);
         card_clock_line(frames, ms);
         two_queues::line(frames);
@@ -10478,7 +10519,7 @@ impl Host {
                 (texture, state_u32),
                 composed && overlay.is_some(),
             );
-            copy.close();
+            stages::during(Stage::Closing, || copy.close());
             let flown = match slot {
                 Some(i) => {
                     let flown = self.execute_own(copy);
@@ -10513,13 +10554,15 @@ impl Host {
                 },
             );
             let called = crate::streamline::present_called(&presenting);
-            let shown = p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) });
+            let shown = stages::during(Stage::SwapPresent, || {
+                p.swap_chain.Present(0, if p.presents_tearing { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) })
+            });
             if shown.is_err() && p.presents_tearing {
                 // A white window on an RTX 5070 at 1440p (2026-11-28): presents that may tear
                 // were not shown. The rest of the run presents at the next refresh.
                 tracing::warn!(code = %shown, frame, "a present shown at once was refused; presenting at the next refresh for the rest of the run");
                 p.presents_tearing = false;
-                let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+                let _ = stages::during(Stage::SwapPresent, || p.swap_chain.Present(0, DXGI_PRESENT(0)));
             } else if shown.is_err() && !p.present_refused {
                 p.present_refused = true;
                 tracing::warn!(code = %shown, frame, "a present was refused (logged once)");
