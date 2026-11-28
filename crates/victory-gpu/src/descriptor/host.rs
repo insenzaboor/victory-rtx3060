@@ -3196,6 +3196,37 @@ impl HostHeap {
         self.keep(index, kept.flatten());
     }
 
+    /// For a clear of unordered access: makes slot `index` (a dynamic one)
+    /// from `view` and returns its handle on the card, a descriptor of the
+    /// same view that the card does not see (this thread's, valid until it
+    /// makes another), and the host resource the view is of. `None` if the
+    /// host cannot make the view (the slot is then a null view).
+    pub(crate) fn clear_view(
+        &self,
+        index: u32,
+        view: &View,
+    ) -> Option<(D3D12_GPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE, ID3D12Resource)> {
+        if self.sampler {
+            return None;
+        }
+        // (Made beside the heap, where it stays after the copy into the slot.)
+        let Some(beside) = staged(false, 0) else {
+            static ONCE: std::sync::Once = std::sync::Once::new();
+            ONCE.call_once(|| {
+                tracing::warn!("no heap beside the card's to clear unordered access views from: the clear is dropped")
+            });
+            return None;
+        };
+        let made = make(view, beside).flatten();
+        if made.is_none() {
+            null_for(view, beside);
+        }
+        self.put(index);
+        self.clear_twin(index);
+        self.keep(index, made.clone());
+        Some((self.gpu_handle(index), beside, made?))
+    }
+
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
     /// from this thread's descriptor of it if the recording `recording` has
     /// made one, else as [`HostHeap::make_at`] does, and keeps that

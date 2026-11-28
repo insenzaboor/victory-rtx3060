@@ -1882,7 +1882,6 @@ impl State {
     /// False if the draw or dispatch must not run: a root SRV it reads
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
-        let l = &list.list;
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
         if crate::host::walls_trace() {
@@ -1899,9 +1898,25 @@ impl State {
         }
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them, with both a view heap and a sampler heap bound.
-        // (`VICTORY_FALLBACK_HEAPS=1`, codec-d/cool_fox 641835a4: a host
-        // heap of one slot for one the title did not set; else only those it
-        // set, as before.)
+        self.bind_heaps(list);
+        // The depth target a draw only tests, for the views of it that the
+        // draw's shaders read (`readable`).
+        let tested = if !compute && self.depth_state == DEPTH_READ {
+            self.depth
+        } else {
+            0
+        };
+        TESTED_DEPTH.set((tested, false));
+        self.bind_rest(list, p, compute)
+    }
+
+    /// The host heaps of the title's bound heaps, on the host list if they
+    /// are not there yet (`VICTORY_FALLBACK_HEAPS=1`, codec-d/cool_fox
+    /// 641835a4: a host heap of one slot for one the title did not set; else
+    /// only those it set, as before). Binding them unsets our root
+    /// signatures.
+    fn bind_heaps(&mut self, list: &HostList) {
+        let l = &list.list;
         let fallback = crate::host::fallback_heaps();
         if (fallback && !self.host_heaps_set) || self.host_heaps != self.heaps {
             let mut view_heap: Option<ID3D12DescriptorHeap> = None;
@@ -1942,14 +1957,11 @@ impl State {
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
         }
-        // The depth target a draw only tests, for the views of it that the
-        // draw's shaders read (`readable`).
-        let tested = if !compute && self.depth_state == DEPTH_READ {
-            self.depth
-        } else {
-            0
-        };
-        TESTED_DEPTH.set((tested, false));
+    }
+
+    /// [`State::bind`] after the heaps.
+    fn bind_rest(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
+        let l = &list.list;
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
@@ -4527,6 +4539,75 @@ impl State {
     pub(crate) fn copied(&mut self) {
         self.window = None;
         self.batch = None;
+    }
+
+    /// `ClearUnorderedAccessView{Uint,Float}` of `view` (what the title's
+    /// descriptor records) to `values` (as bits; floats with `float`), in
+    /// `rects` (none: all of it). The host's clear needs the view in a slot
+    /// of the bound view heap and once more beside it: a dynamic slot of the
+    /// bound heap (given back with the list's others), made from the view as
+    /// a draw's table would make it, the memory prepared as for a draw that
+    /// writes it. False if it could not be done (no view heap bound, no free
+    /// slot, a view the host cannot make or clear).
+    pub(crate) fn clear_unordered(
+        &mut self,
+        list: &HostList,
+        view: &View,
+        values: [u32; 4],
+        float: bool,
+        rects: &[RECT],
+    ) -> bool {
+        const BUFFER: u32 = 1;
+        let words = match view {
+            View::Unordered(_, _, words) => words.as_ref(),
+            View::Placed(true, _, desc) => desc[..10].try_into().ok(),
+            _ => {
+                once!(?view, "a clear of unordered access through a descriptor that is no such view: dropped");
+                return false;
+            }
+        };
+        // The host clears only typed and raw buffer views (raw: flag 1).
+        if let Some(d) = words
+            && d[1] == BUFFER
+            && d[5] != 0
+            && d[8] & 1 == 0
+        {
+            once!(stride = d[5], "a clear of a structured buffer view, which the host does not clear: dropped");
+            return false;
+        }
+        let heap = match self.heaps[0] {
+            0 => None,
+            h => Some(crate::descriptor::heap(h as This)),
+        };
+        let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
+            once!("a clear of unordered access without a bound view heap: dropped");
+            return false;
+        };
+        self.bind_heaps(list);
+        let Some(index) = host.dynamic(1) else {
+            once!("no free dynamic slot for a clear of unordered access: dropped");
+            return false;
+        };
+        self.dynamic.push((std::ptr::from_ref(heap) as usize, host.id(), index, 1));
+        readable(list, ResourceType::Uav, view);
+        let Some((gpu, cpu, resource)) = host.clear_view(index, view) else {
+            once!(?view, "a clear of unordered access the host could not make a view for: dropped");
+            return false;
+        };
+        self.copied();
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| format!("clear unordered access {} {values:x?}", if float { "float" } else { "uint" }));
+        // SAFETY: an open list; the slot is in the bound view heap and the
+        // view beside it is of the same resource, which the list holds.
+        unsafe {
+            if float {
+                list.list.ClearUnorderedAccessViewFloat(gpu, cpu, &resource, &values.map(f32::from_bits), rects);
+            } else {
+                list.list.ClearUnorderedAccessViewUint(gpu, cpu, &resource, &values, rects);
+            }
+        }
+        list.keep(&resource);
+        true
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).

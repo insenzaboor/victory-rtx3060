@@ -62,6 +62,10 @@ pub(crate) extern "system" fn create(
         LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(&raw const *fence as usize);
         start_sweep();
     }
+    VALUES
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(&raw const fence.value as usize, &raw const *fence as usize);
     object::hand_out(FENCE, fence, iid, &FENCE_IIDS, out)
 }
 
@@ -71,6 +75,69 @@ impl Drop for Fence {
             let me = self as *const Fence as usize;
             LIVE.lock().unwrap_or_else(|e| e.into_inner()).retain(|&f| f != me);
         }
+        VALUES.write().unwrap_or_else(|e| e.into_inner()).remove(&(&raw const self.value as usize));
+    }
+}
+
+/// Live fences by the address of their value (their GPU address), for
+/// [`written`]; removed in their drop, under the lock.
+static VALUES: std::sync::RwLock<std::collections::BTreeMap<usize, usize>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+/// Whether a list's bottom-of-pipe write into a fence's value wakes what
+/// waits for that fence where it lands (`VICTORY_FENCE_WRITE_WAKE=1`; off by
+/// default; `VICTORY_AB` may flip it), as the console's fence wakes when the
+/// GPU writes its memory. Without it the events are set by the sweep, up to
+/// 50 ms later ([`sweeps`]), and a blocking wait finds the value only when
+/// it looks again.
+fn write_wake() -> bool {
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(on) = crate::ab::pick("VICTORY_FENCE_WRITE_WAKE") {
+        return on;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FENCE_WRITE_WAKE").is_some_and(|v| v == "1"))
+}
+
+/// Fences woken by [`written`] since the start.
+static WOKEN: AtomicU64 = AtomicU64::new(0);
+
+/// A value was stored at `at` by a list that had run (a bottom-of-pipe
+/// write, `crate::queue::Written::write`): if that is a fence's value, the
+/// events and blocking waits it reached are set now ([`write_wake`]).
+pub(crate) fn written(at: usize) {
+    if write_wake() {
+        wake_at(at);
+    }
+}
+
+/// [`written`] without the switch.
+fn wake_at(at: usize) {
+    let values = VALUES.read().unwrap_or_else(|e| e.into_inner());
+    let Some(&f) = values.get(&at) else {
+        return;
+    };
+    // SAFETY: alive while it is in `VALUES` (its drop takes it out under the
+    // lock held here).
+    let fence = unsafe { &*(f as *const Fence) };
+    let mut waiters = fence.waiters.lock().unwrap_or_else(|e| e.into_inner());
+    let value = fence.value.load(Ordering::Acquire);
+    waiters.retain(|&(wanted, event)| {
+        let reached = wanted <= value;
+        if reached {
+            set_event(event);
+        }
+        !reached
+    });
+    drop(waiters);
+    drop(values);
+    let n = WOKEN.fetch_add(1, Ordering::Relaxed);
+    if n < 4 {
+        tracing::info!(fence = format_args!("{f:#x}"), value, "a fence woken by a list's write into its value (VICTORY_FENCE_WRITE_WAKE)");
+    }
+    let blocked = BLOCKED.0.lock().unwrap_or_else(|e| e.into_inner());
+    if *blocked > 0 {
+        BLOCKED.1.notify_all();
     }
 }
 
@@ -181,15 +248,20 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
             drop(waiters);
             crate::queue::before_sync();
             crate::host::settle_for_fence();
-            if fence.value.load(Ordering::Acquire) >= value {
+            if fence.value.load(Ordering::Acquire) >= value || block_until(fence, value) {
                 return S_OK;
             }
-            tracing::warn!(value, "blocking fence wait not implemented");
+            tracing::warn!(value, "a blocking fence wait not reached in time: failed");
             return E_NOTIMPL;
         }
-        // shortcut: a null event means "block until reached"; nothing can
-        // reach it while no GPU work runs, so fail instead of hanging.
-        tracing::warn!(value, "blocking fence wait not implemented");
+        drop(waiters);
+        // A null event means "block until reached": another thread's
+        // signal (or a held queue's) may get it there. Waited for a while
+        // ([`block_ms`]), then failed as before rather than hung.
+        if block_until(fence, value) {
+            return S_OK;
+        }
+        tracing::warn!(value, "a blocking fence wait not reached in time: failed");
         return E_NOTIMPL;
     }
     waiters.push((value, event as usize));
@@ -226,6 +298,46 @@ pub(crate) fn set(this: This, value: u64) {
         }
         !reached
     });
+    drop(waiters);
+    let blocked = BLOCKED.0.lock().unwrap_or_else(|e| e.into_inner());
+    if *blocked > 0 {
+        BLOCKED.1.notify_all();
+    }
+}
+
+/// Threads in a blocking wait ([`block_until`]), and what wakes them: a
+/// fence set.
+static BLOCKED: (Mutex<u32>, std::sync::Condvar) = (Mutex::new(0), std::sync::Condvar::new());
+
+/// How long a blocking wait (`SetEventOnCompletion` without an event) waits
+/// for its value before it fails (`VICTORY_FENCE_BLOCK_MS`, 2000 if not
+/// given; 0: it fails at once, as before).
+fn block_ms() -> u64 {
+    static MS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MS.get_or_init(|| std::env::var("VICTORY_FENCE_BLOCK_MS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(2000))
+}
+
+/// Blocks until `fence` reaches `value` or [`block_ms`] pass: whether it
+/// reached it. Woken by each fence set, and looks again every few ms for
+/// values written into the fence's memory without a set (bottom-of-pipe
+/// writes, which the sweep would also find).
+fn block_until(fence: &Fence, value: u64) -> bool {
+    let limit = std::time::Duration::from_millis(block_ms());
+    let started = std::time::Instant::now();
+    let mut blocked = BLOCKED.0.lock().unwrap_or_else(|e| e.into_inner());
+    *blocked += 1;
+    let reached = loop {
+        if fence.value.load(Ordering::Acquire) >= value {
+            break true;
+        }
+        let Some(left) = limit.checked_sub(started.elapsed()).filter(|l| !l.is_zero()) else {
+            break false;
+        };
+        let step = left.min(std::time::Duration::from_millis(4));
+        blocked = BLOCKED.1.wait_timeout(blocked, step).unwrap_or_else(|e| e.into_inner()).0;
+    };
+    *blocked -= 1;
+    reached
 }
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     let _called = crate::timeline::span("a fence set");
@@ -328,5 +440,54 @@ mod tests {
         assert_eq!(slot::<Flags>(queried, 0x58)(queried), 0x2);
         assert_eq!(slot::<Release>(queried, 0x10)(queried), 1);
         assert_eq!(slot::<Release>(f, 0x10)(f), 0);
+    }
+
+    /// A wait without an event blocks until another thread's signal gets
+    /// the fence there (it failed at once before).
+    #[test]
+    fn a_wait_without_an_event_blocks_until_the_signal() {
+        let null = std::ptr::null();
+        let mut f = null;
+        assert_eq!(create(null, 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        let at = f as usize;
+        let signaller = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            set(at as This, 5);
+        });
+        type Wait = extern "system" fn(This, u64, *mut c_void) -> HRESULT;
+        assert_eq!(slot::<Wait>(f, 0x48)(f, 5, std::ptr::null_mut()), S_OK);
+        assert!(completed(f) >= 5);
+        signaller.join().unwrap();
+        // Reached already: at once.
+        assert_eq!(slot::<Wait>(f, 0x48)(f, 3, std::ptr::null_mut()), S_OK);
+    }
+
+    /// A store into a fence's value at its GPU address (a list's
+    /// bottom-of-pipe write) sets the events it reached when told of it,
+    /// and none before the value is there.
+    #[test]
+    fn a_write_into_a_fences_value_sets_its_events() {
+        use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+        use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+        let null = std::ptr::null();
+        let mut f = null;
+        assert_eq!(create(null, 0, 0, &FENCE_IIDS[0], &mut f), S_OK);
+        // SAFETY: plain event creation.
+        let event = unsafe { CreateEventW(std::ptr::null(), 1, 0, std::ptr::null()) };
+        assert!(!event.is_null());
+        type Ask = extern "system" fn(This, u64, *mut c_void) -> HRESULT;
+        assert_eq!(slot::<Ask>(f, 0x48)(f, 9, event.cast()), S_OK);
+        let address = gpu_address(f) as usize;
+        // Not there yet: nothing set.
+        wake_at(address);
+        // SAFETY: a live event.
+        assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
+        crate::queue::Written::Value(9).write(address as *mut u8, 8);
+        wake_at(address);
+        wake_at(address + 8);
+        // SAFETY: a live event.
+        assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
+        // SAFETY: ours.
+        unsafe { CloseHandle(event) };
     }
 }
